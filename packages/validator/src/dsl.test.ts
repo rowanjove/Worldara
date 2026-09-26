@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Entity, EntityType, Fact, Relation, RelationType, ValidationRule, World, WorldEvent } from '@world-codex/domain';
-import { evaluateRule, evaluateCondition } from './dsl';
+import { evaluateRule, evaluateCondition, buildEvaluationIndices } from './dsl';
 import { validateWorld, type ValidationContext } from './index';
 
 function createMockContext(): ValidationContext {
@@ -499,5 +499,92 @@ describe('Validator DSL Evaluator', () => {
     rule.enabled = false;
     const issuesDisabled = validateWorld(ctx);
     expect(issuesDisabled.some((i) => i.ruleCode === 'custom-adventurer-title')).toBe(false);
+  });
+
+  it('builds evaluation indices and accelerates rule evaluation', () => {
+    const ctx = createMockContext();
+    const indices = buildEvaluationIndices(ctx);
+
+    expect(indices.factsBySubject.get('entity-bob')?.length).toBeGreaterThan(0);
+    expect(indices.relationsByEntity.get('entity-bob')?.length).toBeGreaterThan(0);
+    expect(indices.eventsByParticipant.get('entity-bob')?.length).toBeGreaterThan(0);
+
+    ctx.entities.push({
+      id: 'entity-newborn',
+      worldId: 'world-1',
+      typeId: 'type-human',
+      name: 'Newborn',
+      subtitle: '',
+      parentEntityId: null,
+      document: {},
+      documentText: '',
+      tags: [],
+      canonStatus: 'canon',
+      revision: 1n,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const factCountRule: ValidationRule = {
+      id: 'entity-fact-count-check',
+      worldId: 'world-1',
+      name: '实体事实数量检查',
+      severity: 'warning',
+      target: 'entity',
+      assert: {
+        count: {
+          target: 'facts',
+          gte: 1,
+        },
+      },
+      message: '实体必须拥有至少一条事实',
+      enabled: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const issuesWithIndices = evaluateRule(factCountRule, ctx, { indices });
+    const issuesWithoutIndices = evaluateRule(factCountRule, ctx);
+
+    expect(issuesWithIndices).toEqual(issuesWithoutIndices);
+    // Newborn has 0 facts, so it should trigger the rule
+    expect(issuesWithIndices.some((i) => i.subjectId === 'entity-newborn')).toBe(true);
+    // Bob has facts, so he should not trigger the rule
+    expect(issuesWithIndices.some((i) => i.subjectId === 'entity-bob')).toBe(false);
+  });
+
+  it('evaluates active_at with float tick numbers safely without RangeError', () => {
+    const ctx = createMockContext();
+    const event = {
+      ...ctx.events[0]!,
+      validFromTick: 100n,
+      validToTick: 200n,
+    };
+
+    expect(
+      evaluateCondition(
+        {
+          active_at: {
+            tick: 150.5,
+          },
+        },
+        ctx,
+        event,
+        'event'
+      )
+    ).toBe(true);
+
+    expect(
+      evaluateCondition(
+        {
+          active_at: {
+            tick: 250.7,
+          },
+        },
+        ctx,
+        event,
+        'event'
+      )
+    ).toBe(false);
   });
 });

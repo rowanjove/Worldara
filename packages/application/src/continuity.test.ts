@@ -272,4 +272,178 @@ describe('reviewSceneContinuity', () => {
     expect(issue).toBeDefined();
     expect(issue?.severity).toBe('warning');
   });
+
+  it('detects premature knowledge with Chinese 2-character keywords', () => {
+    const chineseSecretClaim: Claim = {
+      id: 'claim-secret-cn',
+      worldId: world.id,
+      predicateKey: '解药配方',
+      objectKind: 'scalar',
+      value: '天山雪莲',
+      knownByEntityIds: ['pharmacist-1'],
+      truthStatus: 'true',
+      claimKind: 'secret',
+      sourceRefs: [],
+      canonStatus: 'canon',
+      createdRevision: 1n,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const scene: Scene = {
+      ...baseScene,
+      proseText: '主角在暗格中找到了天山雪莲，秘密终于揭晓。',
+    };
+    const result = reviewSceneContinuity(world, scene, [duncan, malcolm, castle, kingdom], [], [], [chineseSecretClaim]);
+    const issue = result.issues.find((i) => i.code === 'PREMATURE_KNOWLEDGE');
+    expect(issue).toBeDefined();
+    expect(issue?.severity).toBe('warning');
+  });
+
+  it('does NOT trigger false positives for premature knowledge on substrings or stopwords', () => {
+    const commonClaim: Claim = {
+      id: 'claim-common',
+      worldId: world.id,
+      branchId: '00000000-0000-0000-0000-000000000001',
+      predicateKey: 'status',
+      objectKind: 'scalar',
+      value: 'king',
+      knownByEntityIds: ['secret-guard'],
+      truthStatus: 'true',
+      claimKind: 'secret',
+      sourceRefs: [],
+      canonStatus: 'canon',
+      createdRevision: 1n,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    // Text contains "parking" (which has substring "king") and "status", but they are stopwords/substrings
+    const scene: Scene = {
+      ...baseScene,
+      proseText: 'Duncan walked towards the parking lot.',
+    };
+    const result = reviewSceneContinuity(world, scene, [duncan, malcolm, castle, kingdom], [], [], [commonClaim]);
+    const issue = result.issues.find((i) => i.code === 'PREMATURE_KNOWLEDGE');
+    expect(issue).toBeUndefined();
+  });
+
+  it('resolves location hierarchy via active relations', () => {
+    const locFact: Fact = {
+      id: 'f-loc-district',
+      worldId: world.id,
+      branchId: '00000000-0000-0000-0000-000000000001',
+      subjectEntityId: malcolm.id,
+      predicateKey: 'location',
+      objectKind: 'entity',
+      value: null,
+      objectEntityId: kingdom.id,
+      validFromTick: 300n,
+      validToTick: 500n,
+      canonStatus: 'canon',
+      sourceKind: 'manual',
+      createdRevision: 1n,
+      revisionFrom: 1n,
+      revisionTo: null,
+    };
+    // island has no parentEntityId, but has a relation indicating it is within kingdom
+    const locRelation: Relation = {
+      id: 'r-part-of',
+      worldId: world.id,
+      branchId: '00000000-0000-0000-0000-000000000001',
+      sourceEntityId: island.id,
+      targetEntityId: kingdom.id,
+      relationTypeId: 'rel-located-in',
+      description: 'Located in',
+      canonStatus: 'canon',
+      createdRevision: 1n,
+      revisionFrom: 1n,
+      revisionTo: null,
+    };
+    const sceneAtIsland: Scene = {
+      ...baseScene,
+      locationEntityId: island.id,
+    };
+    const result = reviewSceneContinuity(world, sceneAtIsland, [duncan, malcolm, castle, kingdom, island], [locFact], [locRelation], []);
+    const issue = result.issues.find((i) => i.code === 'LOCATION_CONFLICT');
+    expect(issue).toBeUndefined();
+  });
+
+  it('rejects non-spatial relations from suppressing location conflict', () => {
+    const locFact: Fact = {
+      id: 'f-loc-kingdom',
+      worldId: world.id,
+      branchId: '00000000-0000-0000-0000-000000000001',
+      subjectEntityId: malcolm.id,
+      predicateKey: 'location',
+      objectKind: 'entity',
+      value: null,
+      objectEntityId: kingdom.id,
+      validFromTick: 300n,
+      validToTick: 500n,
+      canonStatus: 'canon',
+      sourceKind: 'manual',
+      createdRevision: 1n,
+      revisionFrom: 1n,
+      revisionTo: null,
+    };
+    const hostileRelation: Relation = {
+      id: 'r-war',
+      worldId: world.id,
+      branchId: '00000000-0000-0000-0000-000000000001',
+      sourceEntityId: island.id,
+      targetEntityId: kingdom.id,
+      relationTypeId: 'rel-hostile',
+      description: 'Hostile enemy of',
+      canonStatus: 'canon',
+      createdRevision: 1n,
+      revisionFrom: 1n,
+      revisionTo: null,
+    };
+    const hostileType = {
+      id: 'rel-hostile',
+      worldId: world.id,
+      typeKey: 'enemy',
+      forwardLabel: '敌对',
+      inverseLabel: '敌对',
+      symmetric: true,
+      sourceTypeIds: [],
+      targetTypeIds: [],
+      revision: 1n,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const sceneAtIsland: Scene = {
+      ...baseScene,
+      locationEntityId: island.id,
+    };
+    const result = reviewSceneContinuity(world, sceneAtIsland, [duncan, malcolm, castle, kingdom, island], [locFact], [hostileRelation], [], [hostileType]);
+    const issue = result.issues.find((i) => i.code === 'LOCATION_CONFLICT');
+    expect(issue).toBeDefined();
+  });
+
+  it('prioritizes numeric tick in fact.value over validFromTick 0n for birth and death', () => {
+    const birthFactWithValue: Fact = {
+      id: 'f-birth-later',
+      worldId: world.id,
+      branchId: '00000000-0000-0000-0000-000000000001',
+      subjectEntityId: malcolm.id,
+      predicateKey: 'birth_date',
+      objectKind: 'scalar',
+      value: 600, // Born at tick 600
+      validFromTick: 0n, // Recorded starting at creation tick 0
+      canonStatus: 'canon',
+      sourceKind: 'manual',
+      createdRevision: 1n,
+      revisionFrom: 1n,
+      revisionTo: null,
+    };
+    const sceneBeforeBirth: Scene = {
+      ...baseScene,
+      sceneTick: 400n, // Before birth tick 600
+    };
+    const result = reviewSceneContinuity(world, sceneBeforeBirth, [duncan, malcolm, castle, kingdom], [birthFactWithValue], [], []);
+    const issue = result.issues.find((i) => i.code === 'UNBORN_CHARACTER');
+    expect(issue).toBeDefined();
+    expect(issue?.message).toContain('600');
+  });
 });
+

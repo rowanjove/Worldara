@@ -2,6 +2,7 @@ import React from 'react';
 import type { World, Entity, Relation, WorldEvent, WorldMap, ValidationIssue } from '../../lib/types';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
+import { getGenreInfo } from '../../lib/worldGenres';
 import {
   IconBook,
   IconNetwork,
@@ -13,6 +14,8 @@ import {
   IconAlertTriangle,
   IconPlus,
 } from '../ui/Icons';
+import { WorkflowGuideCard } from './WorkflowGuideCard';
+import type { NavTab } from '../layout/Sidebar';
 
 interface WorldDashboardProps {
   world: World;
@@ -21,9 +24,11 @@ interface WorldDashboardProps {
   events: WorldEvent[];
   maps: WorldMap[];
   issues: ValidationIssue[];
-  onNavigate: (tab: 'entities' | 'graph' | 'timeline' | 'map' | 'canon' | 'ai' | 'schema') => void;
+  workCount?: number;
+  onNavigate: (tab: NavTab) => void;
   onOpenCreateEntity: () => void;
   onOpenCreateEvent: () => void;
+  onOpenTutorial: () => void;
 }
 
 export function WorldDashboard({
@@ -33,9 +38,11 @@ export function WorldDashboard({
   events,
   maps,
   issues,
+  workCount = 0,
   onNavigate,
   onOpenCreateEntity,
   onOpenCreateEvent,
+  onOpenTutorial,
 }: WorldDashboardProps) {
   // 计算 Canon 状态分布
   const canonCount = entities.filter((e) => e.canonStatus === 'canon').length;
@@ -48,36 +55,43 @@ export function WorldDashboard({
   const warningIssues = issues.filter((i) => i.severity !== 'error');
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
       {/* 顶部世界档案信息 */}
-      <div className="panel-card" style={{ padding: '18px 20px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '14px' }}>
+      <div className="panel-card" style={{ padding: '22px 24px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '16px' }}>
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-              <span style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.08em', color: 'var(--canon-gold)', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>
-                世界档案
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '6px' }}>
+              <span style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.08em', color: 'var(--accent)', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>
+                世界概览
               </span>
-              <Badge variant="neutral" size="sm">{world.genre}</Badge>
+              {(() => {
+                const info = getGenreInfo(world.genre);
+                return (
+                  <Badge variant="neutral" size="sm" title={info.description}>
+                    <span>{info.label}</span>
+                  </Badge>
+                );
+              })()}
               {world.archivedAt ? (
-                <Badge variant="archived" size="sm">已归档</Badge>
+                <Badge variant="archived" size="sm">只读模式</Badge>
               ) : (
                 <Badge variant="canon" size="sm">设定一致</Badge>
               )}
             </div>
-            <h1 style={{ fontSize: '20px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '6px' }}>
+            <h1 style={{ fontSize: '24px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '8px' }}>
               {world.name}
             </h1>
-            <p style={{ color: 'var(--text-secondary)', fontSize: '12px', maxWidth: '720px', lineHeight: '1.5' }}>
-              {world.description || '当前世界尚未填写宏观背景描述。所有实体事实、时间切片与因果网络受确定性正典规则约束。'}
+            <p style={{ color: 'var(--text-secondary)', fontSize: '14px', maxWidth: '760px', lineHeight: '1.6' }}>
+              {world.description || '当前世界暂无文字描述。可在偏好设置中补充世界观故事梗概与核心背景设定。'}
             </p>
           </div>
 
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div style={{ display: 'flex', gap: '10px' }}>
             <Button
               variant="gold"
               onClick={onOpenCreateEntity}
               disabled={Boolean(world.archivedAt)}
-              icon={<IconPlus size={13} />}
+              icon={<IconPlus size={15} />}
             >
               录入实体
             </Button>
@@ -85,27 +99,27 @@ export function WorldDashboard({
               variant="secondary"
               onClick={onOpenCreateEvent}
               disabled={Boolean(world.archivedAt)}
-              icon={<IconPlus size={13} />}
+              icon={<IconPlus size={15} />}
             >
               记录事件
             </Button>
           </div>
         </div>
 
-        {/* 核心指标统计横幅 */}
+        {/* 核心指标统计横幅（大字号、清晰可读） */}
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
-            gap: '10px',
-            marginTop: '16px',
-            paddingTop: '14px',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+            gap: '12px',
+            marginTop: '20px',
+            paddingTop: '18px',
             borderTop: '1px solid var(--border-subtle)',
           }}
         >
           <div
             style={{
-              padding: '8px 12px',
+              padding: '12px 16px',
               background: 'var(--bg-app)',
               border: '1px solid var(--border-subtle)',
               borderRadius: 'var(--radius-md)',
@@ -113,18 +127,18 @@ export function WorldDashboard({
             }}
             onClick={() => onNavigate('entities')}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--text-tertiary)' }}>
-              <IconBook size={13} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-tertiary)' }}>
+              <IconBook size={16} />
               <span>实体总数</span>
             </div>
-            <div style={{ fontSize: '18px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '2px', fontFamily: 'var(--font-mono)' }}>
+            <div style={{ fontSize: '24px', fontWeight: 700, color: 'var(--text-primary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
               {entities.length}
             </div>
           </div>
 
           <div
             style={{
-              padding: '8px 12px',
+              padding: '12px 16px',
               background: 'var(--bg-app)',
               border: '1px solid var(--border-subtle)',
               borderRadius: 'var(--radius-md)',
@@ -132,18 +146,18 @@ export function WorldDashboard({
             }}
             onClick={() => onNavigate('graph')}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--text-tertiary)' }}>
-              <IconNetwork size={13} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-tertiary)' }}>
+              <IconNetwork size={16} />
               <span>实体关系</span>
             </div>
-            <div style={{ fontSize: '18px', fontWeight: 600, color: 'var(--accent)', marginTop: '2px', fontFamily: 'var(--font-mono)' }}>
+            <div style={{ fontSize: '24px', fontWeight: 700, color: 'var(--accent)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
               {relations.length}
             </div>
           </div>
 
           <div
             style={{
-              padding: '8px 12px',
+              padding: '12px 16px',
               background: 'var(--bg-app)',
               border: '1px solid var(--border-subtle)',
               borderRadius: 'var(--radius-md)',
@@ -151,18 +165,18 @@ export function WorldDashboard({
             }}
             onClick={() => onNavigate('timeline')}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--text-tertiary)' }}>
-              <IconClock size={13} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-tertiary)' }}>
+              <IconClock size={16} />
               <span>历史事件</span>
             </div>
-            <div style={{ fontSize: '18px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '2px', fontFamily: 'var(--font-mono)' }}>
+            <div style={{ fontSize: '24px', fontWeight: 700, color: 'var(--text-primary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
               {events.length}
             </div>
           </div>
 
           <div
             style={{
-              padding: '8px 12px',
+              padding: '12px 16px',
               background: 'var(--bg-app)',
               border: '1px solid var(--border-subtle)',
               borderRadius: 'var(--radius-md)',
@@ -170,18 +184,18 @@ export function WorldDashboard({
             }}
             onClick={() => onNavigate('map')}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--text-tertiary)' }}>
-              <IconMap size={13} />
-              <span>地图图层</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-tertiary)' }}>
+              <IconMap size={16} />
+              <span>地图数量</span>
             </div>
-            <div style={{ fontSize: '18px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '2px', fontFamily: 'var(--font-mono)' }}>
+            <div style={{ fontSize: '24px', fontWeight: 700, color: 'var(--text-primary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
               {maps.length}
             </div>
           </div>
 
           <div
             style={{
-              padding: '8px 12px',
+              padding: '12px 16px',
               background: 'var(--bg-app)',
               border: '1px solid var(--border-subtle)',
               borderRadius: 'var(--radius-md)',
@@ -189,39 +203,51 @@ export function WorldDashboard({
             }}
             onClick={() => onNavigate('canon')}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--text-tertiary)' }}>
-              <IconScale size={13} />
-              <span>校验规则</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-tertiary)' }}>
+              <IconScale size={16} />
+              <span>规则检查</span>
             </div>
             <div
               style={{
-                fontSize: '18px',
-                fontWeight: 600,
+                fontSize: '24px',
+                fontWeight: 700,
                 color: errorIssues.length > 0 ? 'var(--danger)' : 'var(--success)',
-                marginTop: '2px',
+                marginTop: '4px',
                 fontFamily: 'var(--font-mono)',
               }}
             >
-              {issues.length === 0 ? '全量通过' : `${issues.length} 项问题`}
+              {issues.length === 0 ? '无冲突' : `${issues.length} 项问题`}
             </div>
           </div>
         </div>
       </div>
 
+      {/* 世界观构建工作流路线图向导 */}
+      <WorkflowGuideCard
+        entityCount={entities.length}
+        relationCount={relations.length}
+        eventCount={events.length}
+        mapCount={maps.length}
+        workCount={workCount}
+        issueCount={issues.length}
+        onNavigate={onNavigate}
+        onOpenTutorial={onOpenTutorial}
+      />
+
       {/* 两栏内容：正典状态治理 & 核心工作区 */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '16px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '20px' }}>
         {/* 正典状态分布 */}
         <div className="panel-card">
           <div className="panel-header">
             <div>
               <h2 className="panel-title">
-                <IconScale size={15} style={{ color: 'var(--canon-gold)' }} />
-                <span>正典状态</span>
+                <IconScale size={17} style={{ color: 'var(--accent)' }} />
+                <span>设定成熟度</span>
               </h2>
-              <p className="panel-subtitle">实体与事实条目的生命周期状态分布</p>
+              <p className="panel-subtitle">正式设定与草稿状态分布</p>
             </div>
             <Button variant="ghost" size="sm" onClick={() => onNavigate('canon')}>
-              管理正典 →
+              管理设定 →
             </Button>
           </div>
 
@@ -230,51 +256,51 @@ export function WorldDashboard({
             <div
               style={{
                 display: 'flex',
-                height: '5px',
+                height: '6px',
                 borderRadius: '99px',
                 overflow: 'hidden',
                 backgroundColor: 'var(--border-subtle)',
-                marginBottom: '14px',
+                marginBottom: '16px',
               }}
             >
-              <div style={{ width: `${(canonCount / totalEntities) * 100}%`, backgroundColor: 'var(--canon-gold)' }} title={`Canon: ${canonCount}`} />
+              <div style={{ width: `${(canonCount / totalEntities) * 100}%`, backgroundColor: 'var(--accent)' }} title={`Canon: ${canonCount}`} />
               <div style={{ width: `${(pendingCount / totalEntities) * 100}%`, backgroundColor: 'var(--warning)' }} title={`Pending: ${pendingCount}`} />
               <div style={{ width: `${(draftCount / totalEntities) * 100}%`, backgroundColor: 'var(--draft)' }} title={`Draft: ${draftCount}`} />
               <div style={{ width: `${(retconnedCount / totalEntities) * 100}%`, backgroundColor: 'var(--danger)' }} title={`Retconned: ${retconnedCount}`} />
             </div>
           )}
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 <Badge variant="canon">Canon</Badge>
-                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>正式确立的正典设定，受版本与一致性校验约束</span>
+                <span style={{ fontSize: '13.5px', color: 'var(--text-secondary)' }}>定稿设定（正式确立，参与冲突校验）</span>
               </div>
-              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '13px' }}>{canonCount}</strong>
+              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '15px' }}>{canonCount}</strong>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 <Badge variant="pending">Pending</Badge>
-                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>已录入待审，等待确定性规则冲突校验</span>
+                <span style={{ fontSize: '13.5px', color: 'var(--text-secondary)' }}>待审设定（已录入，等待校验）</span>
               </div>
-              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '13px' }}>{pendingCount}</strong>
+              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '15px' }}>{pendingCount}</strong>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 <Badge variant="draft">Draft</Badge>
-                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>作者工作草稿，隔离于正典引用池之外</span>
+                <span style={{ fontSize: '13.5px', color: 'var(--text-secondary)' }}>随手草稿（临时记录，不参与正文约束）</span>
               </div>
-              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '13px' }}>{draftCount}</strong>
+              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '15px' }}>{draftCount}</strong>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 <Badge variant="retconned">Retconned</Badge>
-                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>因后续设定修改或历史重构追溯失效</span>
+                <span style={{ fontSize: '13.5px', color: 'var(--text-secondary)' }}>已废止条目（被新设定推翻的旧设定）</span>
               </div>
-              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '13px' }}>{retconnedCount}</strong>
+              <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '15px' }}>{retconnedCount}</strong>
             </div>
 
             {issues.length > 0 && (

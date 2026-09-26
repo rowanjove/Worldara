@@ -69,23 +69,59 @@ export interface CreateClaimInput {
   revisionTo?: bigint | null;
 }
 
+export interface ListEntitiesOptions {
+  entityIds?: string[];
+  typeId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListFactsOptions {
+  fromTick?: bigint;
+  toTick?: bigint;
+  canonStatus?: import('@world-codex/domain').CanonStatus | 'all';
+  subjectEntityId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListRelationsOptions {
+  fromTick?: bigint;
+  toTick?: bigint;
+  atTick?: bigint;
+  canonStatus?: import('@world-codex/domain').CanonStatus | 'all';
+  entityId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListEventsOptions {
+  fromTick?: bigint;
+  toTick?: bigint;
+  canonStatus?: import('@world-codex/domain').CanonStatus | 'all';
+  participantEntityId?: string;
+  limit?: number;
+  offset?: number;
+}
+
 export interface TemporalRepository {
   getWorld(id: string): Promise<World | null>;
   getEntity(worldId: string, entityId: string): Promise<Entity | null>;
-  listEntities(worldId: string): Promise<Entity[]>;
+  listEntities(worldId: string, options?: ListEntitiesOptions): Promise<Entity[]>;
   listSnapshotBaseEntities(worldId: string, asOfRevision?: bigint): Promise<Entity[]>;
   listMaps(worldId: string): Promise<WorldMap[]>;
   listMapFeatures(worldId: string, mapId: string): Promise<MapFeature[]>;
   listAllMapFeatures(worldId: string): Promise<MapFeature[]>;
   listEntityTypes(worldId: string): Promise<import('@world-codex/domain').EntityType[]>;
   createFact(input: CreateFactInput, expectedWorldRevision: bigint): Promise<Fact>;
-  listFacts(worldId: string): Promise<Fact[]>;
+  listFacts(worldId: string, options?: ListFactsOptions): Promise<Fact[]>;
   createRelationType(input: CreateEntityTypeInput & { forwardLabel: string; inverseLabel: string; symmetric: boolean; sourceTypeIds: string[]; targetTypeIds: string[] }, expectedWorldRevision: bigint): Promise<RelationType>;
   listRelationTypes(worldId: string): Promise<RelationType[]>;
   createRelation(input: CreateRelationInput, expectedWorldRevision: bigint): Promise<Relation>;
-  listRelations(worldId: string): Promise<Relation[]>;
+  listRelations(worldId: string, options?: ListRelationsOptions): Promise<Relation[]>;
   createEvent(input: CreateEventInput, expectedWorldRevision: bigint): Promise<WorldEvent>;
-  listEvents(worldId: string): Promise<WorldEvent[]>;
+  getEvent?(worldId: string, eventId: string): Promise<WorldEvent | null>;
+  listEvents(worldId: string, options?: ListEventsOptions): Promise<WorldEvent[]>;
   createClaim(input: CreateClaimInput, expectedWorldRevision: bigint): Promise<import('@world-codex/domain').Claim>;
   getClaim(worldId: string, claimId: string): Promise<import('@world-codex/domain').Claim | null>;
   listClaims(worldId: string): Promise<import('@world-codex/domain').Claim[]>;

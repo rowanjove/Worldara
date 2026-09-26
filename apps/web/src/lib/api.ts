@@ -22,9 +22,33 @@ import type {
   Scene,
   Plotline,
   ContinuityReview,
+  ImportInspection,
+  ImportCommitResult,
+  WorldCheckpoint,
+  Foreshadowing,
+  ForeshadowingStatus,
+  ForeshadowingAuditResult,
+  CalendarRecord,
+  CalendarVersion,
+  CalendarDefinition,
+  ConvertedWorldDate,
+  MapElement,
 } from './types';
+import { featureToElement, elementToFeature } from '../components/map-editor/utils/elementAdapter';
 
-const API_BASE = '/api/backend';
+
+function getApiBase(): string {
+  if (typeof window !== 'undefined' && (window as unknown as { __WORLDARA_PORT__?: number }).__WORLDARA_PORT__) {
+    return `http://127.0.0.1:${(window as unknown as { __WORLDARA_PORT__?: number }).__WORLDARA_PORT__}`;
+  }
+  return process.env.NEXT_PUBLIC_API_URL ?? 'http://127.0.0.1:4000';
+}
+
+const API_BASE = {
+  toString() {
+    return getApiBase();
+  },
+};
 
 async function handleResponse<T>(res: Response, fallbackMessage: string): Promise<T> {
   if (!res.ok) {
@@ -43,13 +67,41 @@ async function handleResponse<T>(res: Response, fallbackMessage: string): Promis
   return json.data as T;
 }
 
+async function fetchAllPages<T>(url: string, fallbackMessage: string): Promise<T[]> {
+  const items: T[] = [];
+  const visited = new Set<string>();
+  let nextUrl: string | null = url;
+  while (nextUrl) {
+    if (visited.has(nextUrl)) throw new Error('分页游标重复，已停止加载');
+    visited.add(nextUrl);
+    const res = await fetch(nextUrl, { cache: 'no-store' });
+    if (!res.ok) {
+      let message = fallbackMessage;
+      try {
+        const body = await res.json();
+        if (body?.error?.message) message = body.error.message;
+      } catch {
+        // Keep the user-facing fallback when the response is not JSON.
+      }
+      throw new Error(message);
+    }
+    const json = await res.json() as { data?: T[]; page?: { nextCursor?: string | null } };
+    if (!Array.isArray(json.data)) throw new Error(`${fallbackMessage}：服务器返回了无效分页数据`);
+    items.push(...json.data);
+    const cursor = json.page?.nextCursor;
+    if (!cursor) break;
+    const currentPageUrl: URL = new URL(nextUrl);
+    currentPageUrl.searchParams.set('cursor', cursor);
+    const followingPageUrl: string = currentPageUrl.toString();
+    nextUrl = followingPageUrl;
+  }
+  return items;
+}
+
 export const api = {
   // Worlds
   async listWorlds(includeArchived = false): Promise<World[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds${includeArchived ? '?includeArchived=true' : ''}`, {
-      cache: 'no-store',
-    });
-    return handleResponse<World[]>(res, '获取世界列表失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds${includeArchived ? '?includeArchived=true' : ''}`, '获取世界列表失败');
   },
 
   async getWorld(worldId: string): Promise<World> {
@@ -77,11 +129,50 @@ export const api = {
 
   async toggleWorldArchive(worldId: string, revision: string, isCurrentlyArchived: boolean): Promise<World> {
     const action = isCurrentlyArchived ? 'restore' : 'archive';
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/${action}`, {
+    let res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/${action}`, {
       method: 'POST',
       headers: { 'if-match': revision },
     });
+    if (res.status === 409 || res.status === 412) {
+      try {
+        const freshWorld = await this.getWorld(worldId);
+        res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/${action}`, {
+          method: 'POST',
+          headers: { 'if-match': freshWorld.revision },
+        });
+      } catch {
+        // preserve original response
+      }
+    }
     return handleResponse<World>(res, isCurrentlyArchived ? '恢复世界失败' : '归档世界失败');
+  },
+
+  async deleteWorld(worldId: string, revision: string): Promise<void> {
+    let res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (res.status === 409 || res.status === 412) {
+      try {
+        const freshWorld = await this.getWorld(worldId);
+        res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}`, {
+          method: 'DELETE',
+          headers: { 'if-match': freshWorld.revision },
+        });
+      } catch {
+        // preserve original response
+      }
+    }
+    if (!res.ok) {
+      let msg = '删除世界失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
   },
 
   async updateTimeCursor(worldId: string, revision: string, tick: string): Promise<World> {
@@ -115,8 +206,7 @@ export const api = {
 
   // Entity Types
   async listEntityTypes(worldId: string): Promise<EntityType[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/entity-types`, { cache: 'no-store' });
-    return handleResponse<EntityType[]>(res, '获取实体类型失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/entity-types`, '获取实体类型失败');
   },
 
   async createEntityType(
@@ -133,9 +223,8 @@ export const api = {
   },
 
   // Entities
-  async listEntities(worldId: string): Promise<Entity[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/entities`, { cache: 'no-store' });
-    return handleResponse<Entity[]>(res, '获取实体列表失败');
+  async listEntities(worldId: string, limit = 2000): Promise<Entity[]> {
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/entities?limit=${limit}`, '获取实体列表失败');
   },
 
   async createEntity(
@@ -171,6 +260,23 @@ export const api = {
     return handleResponse<Entity>(res, '更新实体失败');
   },
 
+  async deleteEntity(worldId: string, entityId: string, revision: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/entities/${entityId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (!res.ok) {
+      let msg = '删除实体失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+  },
+
   async listBacklinks(worldId: string, entityId: string): Promise<Array<{ entityId: string; name: string }>> {
     const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/entities/${entityId}/backlinks`, { cache: 'no-store' });
     return handleResponse(res, '获取反向链接失败');
@@ -201,8 +307,7 @@ export const api = {
 
   // Relations & Relation Types
   async listRelationTypes(worldId: string): Promise<RelationType[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/relation-types`, { cache: 'no-store' });
-    return handleResponse<RelationType[]>(res, '获取关系类型失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/relation-types`, '获取关系类型失败');
   },
 
   async createRelationType(
@@ -224,9 +329,8 @@ export const api = {
     return handleResponse<RelationType>(res, '创建关系类型失败');
   },
 
-  async listRelations(worldId: string): Promise<Relation[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/relations`, { cache: 'no-store' });
-    return handleResponse<Relation[]>(res, '获取实体关系失败');
+  async listRelations(worldId: string, limit = 2000): Promise<Relation[]> {
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/relations?limit=${limit}`, '获取实体关系失败');
   },
 
   async createRelation(
@@ -248,9 +352,8 @@ export const api = {
   },
 
   // Events & Timeline
-  async listEvents(worldId: string): Promise<WorldEvent[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/events`, { cache: 'no-store' });
-    return handleResponse<WorldEvent[]>(res, '获取事件列表失败');
+  async listEvents(worldId: string, limit = 2000): Promise<WorldEvent[]> {
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/events?limit=${limit}`, '获取事件列表失败');
   },
 
   async createEvent(
@@ -276,8 +379,7 @@ export const api = {
 
   // Maps, Layers & Features
   async listMaps(worldId: string): Promise<WorldMap[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps`, { cache: 'no-store' });
-    return handleResponse<WorldMap[]>(res, '获取地图列表失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/maps`, '获取地图列表失败');
   },
 
   async createMap(
@@ -308,7 +410,7 @@ export const api = {
       currentRevision = ref.revision;
     }
 
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps`, {
+    let res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'if-match': currentRevision },
       body: JSON.stringify({
@@ -318,7 +420,63 @@ export const api = {
         ...(assetId ? { assetId } : {}),
       }),
     });
+    if (res.status === 409 || res.status === 412) {
+      try {
+        const ref = await this.getWorld(worldId);
+        currentRevision = ref.revision;
+        res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'if-match': currentRevision },
+          body: JSON.stringify({
+            name: data.name.trim(),
+            width: data.width,
+            height: data.height,
+            ...(assetId ? { assetId } : {}),
+          }),
+        });
+      } catch {
+        // preserve original response
+      }
+    }
     return handleResponse<WorldMap>(res, '创建地图失败');
+  },
+
+  async deleteMap(worldId: string, revision: string, mapId: string): Promise<void> {
+    let currentRevision = revision;
+    let res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}`, {
+      method: 'DELETE',
+      headers: {
+        'If-Match': currentRevision,
+      },
+    });
+    if (res.status === 409 || res.status === 412) {
+      try {
+        const refWorld = await this.getWorld(worldId);
+        currentRevision = refWorld.revision;
+        res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}`, {
+          method: 'DELETE',
+          headers: {
+            'If-Match': currentRevision,
+          },
+        });
+      } catch {
+        // preserve original response
+      }
+    }
+    if (!res.ok) {
+      let msg = '删除地图失败';
+      try {
+        const err = await res.json();
+        if (err?.error?.message) {
+          msg = err.error.message;
+        } else if (err?.message) {
+          msg = err.message;
+        }
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
   },
 
   async listMapLayers(worldId: string, mapId: string): Promise<MapLayer[]> {
@@ -330,7 +488,7 @@ export const api = {
     worldId: string,
     mapId: string,
     revision: string,
-    data: { name: string; kind: 'base' | 'overlay' | 'annotation'; opacity?: number }
+    data: { name: string; kind: 'base' | 'overlay' | 'annotation'; opacity?: number; style?: Record<string, unknown> }
   ): Promise<MapLayer> {
     const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}/layers`, {
       method: 'POST',
@@ -339,6 +497,7 @@ export const api = {
         name: data.name.trim(),
         kind: data.kind,
         opacity: data.opacity ?? 1,
+        style: data.style ?? {},
       }),
     });
     return handleResponse<MapLayer>(res, '创建图层失败');
@@ -349,7 +508,7 @@ export const api = {
     mapId: string,
     layerId: string,
     revision: string,
-    patch: { visible?: boolean; opacity?: number }
+    patch: { name?: string; visible?: boolean; opacity?: number; style?: Record<string, unknown> }
   ): Promise<MapLayer> {
     const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}/layers/${layerId}`, {
       method: 'PATCH',
@@ -360,8 +519,7 @@ export const api = {
   },
 
   async listMapFeatures(worldId: string, mapId: string): Promise<MapFeature[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}/features`, { cache: 'no-store' });
-    return handleResponse<MapFeature[]>(res, '获取地图要素失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}/features?limit=2000`, '获取地图要素失败');
   },
 
   async createMapFeature(
@@ -386,6 +544,98 @@ export const api = {
       }),
     });
     return handleResponse<MapFeature>(res, '创建地图要素失败');
+  },
+
+  async deleteMapFeature(worldId: string, revision: string, mapId: string, featureId: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}/features/${featureId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (!res.ok) {
+      let msg = '删除地图要素失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+  },
+
+  // Map Elements 2.0
+  async listMapElements(worldId: string, mapId: string): Promise<MapElement[]> {
+    const features = await this.listMapFeatures(worldId, mapId);
+    return features.map((f) => featureToElement(f));
+  },
+
+  async createMapElement(worldId: string, mapId: string, revision: string, element: MapElement): Promise<MapElement> {
+    const feat = elementToFeature(element);
+    const created = await this.createMapFeature(worldId, mapId, revision, {
+      kind: feat.kind as 'marker' | 'polygon',
+      geometry: feat.geometry as { type: string; coordinates: number[] | number[][][] },
+      ...(feat.layerId ? { layerId: feat.layerId } : {}),
+      ...(feat.entityId ? { entityId: feat.entityId } : {}),
+    });
+    return featureToElement(created);
+  },
+
+  async deleteMapElement(worldId: string, revision: string, mapId: string, elementId: string): Promise<void> {
+    return this.deleteMapFeature(worldId, revision, mapId, elementId);
+  },
+
+  async batchSaveMapElements(
+    worldId: string,
+    mapId: string,
+    revision: string,
+    elements: MapElement[]
+  ): Promise<void> {
+    const features = elements.map((el) => {
+      const feat = elementToFeature(el);
+      return {
+        type: 'Feature',
+        geometry: feat.geometry,
+        properties: {
+          ...feat.properties,
+          ...(feat.layerId ? { layerId: feat.layerId } : {}),
+          ...(feat.entityId ? { entityId: feat.entityId } : {}),
+        },
+      };
+    });
+
+    let res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}/import.geojson?replace=true`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify({
+        type: 'FeatureCollection',
+        features,
+      }),
+    });
+    if (res.status === 409 || res.status === 412) {
+      try {
+        const refWorld = await this.getWorld(worldId);
+        res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/maps/${mapId}/import.geojson?replace=true`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'if-match': refWorld.revision },
+          body: JSON.stringify({
+            type: 'FeatureCollection',
+            features,
+          }),
+        });
+      } catch {
+        // preserve original response
+      }
+    }
+    if (!res.ok) {
+      let msg = '批量保存地图元素失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
   },
 
   // Canon & Validation
@@ -462,22 +712,102 @@ export const api = {
   },
 
   async listBranches(worldId: string): Promise<TimelineBranch[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/branches`, { cache: 'no-store' });
-    return handleResponse<TimelineBranch[]>(res, '获取时间线分支失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/branches`, '获取时间线分支失败');
   },
 
-  async createBranch(worldId: string, revision: string, data: { name: string; status?: TimelineBranch['status'] }): Promise<TimelineBranch> {
+  async createBranch(
+    worldId: string,
+    revision: string,
+    data: {
+      name: string;
+      status?: TimelineBranch['status'];
+      parentBranchId?: string;
+      forkTick?: string;
+    }
+  ): Promise<TimelineBranch> {
     const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/branches`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'if-match': revision },
-      body: JSON.stringify({ name: data.name.trim(), status: data.status ?? 'sandbox' }),
+      body: JSON.stringify({
+        name: data.name.trim(),
+        status: data.status ?? 'sandbox',
+        ...(data.parentBranchId ? { parentBranchId: data.parentBranchId } : {}),
+        ...(data.forkTick !== undefined && data.forkTick !== '' ? { forkTick: data.forkTick } : {}),
+      }),
     });
     return handleResponse<TimelineBranch>(res, '创建时间线分支失败');
   },
 
+  // Calendars & Epoch Conversion
+  async listCalendars(worldId: string): Promise<CalendarRecord[]> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/calendars`, { cache: 'no-store' });
+    return handleResponse<CalendarRecord[]>(res, '获取历法列表失败');
+  },
+
+  async createCalendar(
+    worldId: string,
+    revision: string,
+    data: { name: string; definition: CalendarDefinition }
+  ): Promise<{ calendar: CalendarRecord; version: CalendarVersion }> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/calendars`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify(data),
+    });
+    return handleResponse<{ calendar: CalendarRecord; version: CalendarVersion }>(res, '创建历法失败');
+  },
+
+  async listCalendarVersions(worldId: string, calendarId: string): Promise<CalendarVersion[]> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/calendars/${calendarId}/versions`, { cache: 'no-store' });
+    return handleResponse<CalendarVersion[]>(res, '获取历法版本失败');
+  },
+
+  async createCalendarVersion(
+    worldId: string,
+    calendarId: string,
+    revision: string,
+    definition: CalendarDefinition
+  ): Promise<CalendarVersion> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/calendars/${calendarId}/versions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify({ definition }),
+    });
+    return handleResponse<CalendarVersion>(res, '创建历法新版本失败');
+  },
+
+  async setDefaultCalendarVersion(
+    worldId: string,
+    calendarId: string,
+    versionId: string,
+    revision: string
+  ): Promise<World> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/calendars/${calendarId}/versions/${versionId}/default`, {
+      method: 'POST',
+      headers: { 'if-match': revision },
+    });
+    return handleResponse<World>(res, '设置默认历法版本失败');
+  },
+
+  async convertCalendar(
+    worldId: string,
+    data: {
+      calendarVersionId?: string | undefined;
+      definition?: CalendarDefinition | undefined;
+      date?: { year: number; month: number; day: number } | undefined;
+      tick?: string | undefined;
+    }
+  ): Promise<ConvertedWorldDate> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/calendars/convert`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    return handleResponse<ConvertedWorldDate>(res, '历法时空转换失败');
+  },
+
   async listClaims(worldId: string): Promise<Claim[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/claims?canonStatus=all`, { cache: 'no-store' });
-    return handleResponse<Claim[]>(res, '获取主张失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/claims?canonStatus=all`, '获取主张失败');
   },
 
   async createClaim(
@@ -502,8 +832,7 @@ export const api = {
   },
 
   async listRules(worldId: string): Promise<ValidationRule[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/rules`, { cache: 'no-store' });
-    return handleResponse<ValidationRule[]>(res, '获取校验规则失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/rules`, '获取校验规则失败');
   },
 
   async createRule(worldId: string, revision: string, data: { name: string; assert: Record<string, unknown>; severity?: string; message?: string }): Promise<ValidationRule> {
@@ -520,23 +849,47 @@ export const api = {
     return handleResponse<ValidationRule>(res, '创建校验规则失败');
   },
 
-  async listWorks(worldId: string): Promise<Work[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/works`, { cache: 'no-store' });
-    return handleResponse<Work[]>(res, '获取作品失败');
+  async listWorks(worldId: string, limit = 2000): Promise<Work[]> {
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/works?limit=${limit}`, '获取作品失败');
   },
 
-  async createWork(worldId: string, revision: string, data: { title: string; type?: string }): Promise<Work> {
+  async createWork(worldId: string, revision: string, data: { title: string; type?: string; description?: string }): Promise<Work> {
     const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/works`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'if-match': revision },
-      body: JSON.stringify({ title: data.title.trim(), type: data.type ?? 'novel' }),
+      body: JSON.stringify({ title: data.title.trim(), type: data.type ?? 'novel', ...(data.description ? { description: data.description } : {}) }),
     });
     return handleResponse<Work>(res, '创建作品失败');
   },
 
-  async listChapters(worldId: string, workId: string): Promise<Chapter[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/works/${workId}/chapters`, { cache: 'no-store' });
-    return handleResponse<Chapter[]>(res, '获取章节失败');
+  async updateWork(worldId: string, workId: string, revision: string, data: { title?: string; type?: string; description?: string }): Promise<Work> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/works/${workId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify(data),
+    });
+    return handleResponse<Work>(res, '更新作品失败');
+  },
+
+  async deleteWork(worldId: string, workId: string, revision: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/works/${workId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (!res.ok) {
+      let msg = '删除作品失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+  },
+
+  async listChapters(worldId: string, workId: string, limit = 2000): Promise<Chapter[]> {
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/works/${workId}/chapters?limit=${limit}`, '获取章节失败');
   },
 
   async createChapter(worldId: string, workId: string, revision: string, title: string): Promise<Chapter> {
@@ -548,31 +901,337 @@ export const api = {
     return handleResponse<Chapter>(res, '创建章节失败');
   },
 
-  async listScenes(worldId: string, chapterId: string): Promise<Scene[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/chapters/${chapterId}/scenes`, { cache: 'no-store' });
-    return handleResponse<Scene[]>(res, '获取场景失败');
+  async updateChapter(worldId: string, chapterId: string, revision: string, data: { title?: string; orderIndex?: number }): Promise<Chapter> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/chapters/${chapterId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify(data),
+    });
+    return handleResponse<Chapter>(res, '更新章节失败');
   },
 
-  async createScene(worldId: string, chapterId: string, revision: string, data: { title?: string; proseText?: string; povCharacterId?: string }): Promise<Scene> {
+  async deleteChapter(worldId: string, chapterId: string, revision: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/chapters/${chapterId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (!res.ok) {
+      let msg = '删除章节失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+  },
+
+  async listScenes(worldId: string, chapterId: string, limit = 2000): Promise<Scene[]> {
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/chapters/${chapterId}/scenes?limit=${limit}`, '获取场景失败');
+  },
+
+  async createScene(
+    worldId: string,
+    chapterId: string,
+    revision: string,
+    data: {
+      title?: string;
+      orderIndex?: number;
+      proseText?: string;
+      sceneTick?: string;
+      povCharacterId?: string;
+      locationEntityId?: string;
+      participantEntityIds?: string[];
+      plotlineIds?: string[];
+    }
+  ): Promise<Scene> {
     const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/chapters/${chapterId}/scenes`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'if-match': revision },
       body: JSON.stringify({
         title: data.title?.trim() || 'Untitled scene',
         proseText: data.proseText ?? '',
+        ...(data.orderIndex !== undefined ? { orderIndex: data.orderIndex } : {}),
+        ...(data.sceneTick !== undefined ? { sceneTick: data.sceneTick } : {}),
         ...(data.povCharacterId ? { povCharacterId: data.povCharacterId } : {}),
+        ...(data.locationEntityId ? { locationEntityId: data.locationEntityId } : {}),
+        ...(data.participantEntityIds ? { participantEntityIds: data.participantEntityIds } : {}),
+        ...(data.plotlineIds ? { plotlineIds: data.plotlineIds } : {}),
       }),
     });
     return handleResponse<Scene>(res, '创建场景失败');
   },
 
+  async updateScene(
+    worldId: string,
+    sceneId: string,
+    revision: string,
+    data: {
+      title?: string;
+      orderIndex?: number;
+      sceneTick?: string;
+      povCharacterId?: string | null;
+      locationEntityId?: string | null;
+      participantEntityIds?: string[];
+      plotlineIds?: string[];
+      proseText?: string;
+      status?: string;
+    }
+  ): Promise<Scene> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/scenes/${sceneId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify(data),
+    });
+    return handleResponse<Scene>(res, '更新场景失败');
+  },
+
+  async deleteScene(worldId: string, sceneId: string, revision: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/scenes/${sceneId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (!res.ok) {
+      let msg = '删除场景失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+  },
+
   async listPlotlines(worldId: string): Promise<Plotline[]> {
-    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/plotlines`, { cache: 'no-store' });
-    return handleResponse<Plotline[]>(res, '获取剧情线失败');
+    return fetchAllPages(`${API_BASE}/api/v1/worlds/${worldId}/plotlines`, '获取剧情线失败');
+  },
+
+  async createPlotline(
+    worldId: string,
+    revision: string,
+    data: {
+      title: string;
+      summary?: string;
+      status?: string;
+      currentStage?: string;
+      characterEntityIds?: string[];
+      eventIds?: string[];
+    }
+  ): Promise<Plotline> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/plotlines`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify({
+        title: data.title.trim(),
+        summary: data.summary?.trim() ?? '',
+        status: data.status ?? 'active',
+        currentStage: data.currentStage ?? 'setup',
+        characterEntityIds: data.characterEntityIds ?? [],
+        eventIds: data.eventIds ?? [],
+      }),
+    });
+    return handleResponse<Plotline>(res, '创建剧情线失败');
+  },
+
+  async updatePlotline(
+    worldId: string,
+    plotlineId: string,
+    revision: string,
+    data: Partial<{
+      title: string;
+      summary: string;
+      status: string;
+      currentStage: string;
+      characterEntityIds: string[];
+      eventIds: string[];
+    }>
+  ): Promise<Plotline> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/plotlines/${plotlineId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify(data),
+    });
+    return handleResponse<Plotline>(res, '更新剧情线失败');
+  },
+
+  async deletePlotline(worldId: string, plotlineId: string, revision: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/plotlines/${plotlineId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (!res.ok) {
+      let msg = '删除剧情线失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+  },
+
+  // Foreshadowings
+  async listForeshadowings(worldId: string, plotlineId?: string): Promise<Foreshadowing[]> {
+    const url = plotlineId
+      ? `${API_BASE}/api/v1/worlds/${worldId}/foreshadowings?plotlineId=${encodeURIComponent(plotlineId)}`
+      : `${API_BASE}/api/v1/worlds/${worldId}/foreshadowings`;
+    return fetchAllPages(url, '获取伏笔列表失败');
+  },
+
+  async createForeshadowing(
+    worldId: string,
+    revision: string,
+    data: {
+      title: string;
+      description?: string | undefined;
+      setupSceneId: string;
+      setupTick?: string | undefined;
+      payoffSceneId?: string | undefined;
+      payoffTick?: string | undefined;
+      relatedEntityIds?: string[] | undefined;
+      plotlineId?: string | undefined;
+      status?: ForeshadowingStatus | undefined;
+    }
+  ): Promise<Foreshadowing> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/foreshadowings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify({
+        title: data.title.trim(),
+        description: data.description?.trim() ?? '',
+        setupSceneId: data.setupSceneId,
+        ...(data.setupTick !== undefined && data.setupTick !== '' ? { setupTick: data.setupTick } : {}),
+        ...(data.payoffSceneId ? { payoffSceneId: data.payoffSceneId } : {}),
+        ...(data.payoffTick !== undefined && data.payoffTick !== '' ? { payoffTick: data.payoffTick } : {}),
+        relatedEntityIds: data.relatedEntityIds ?? [],
+        ...(data.plotlineId ? { plotlineId: data.plotlineId } : {}),
+        status: data.status ?? 'open',
+      }),
+    });
+    return handleResponse<Foreshadowing>(res, '创建伏笔失败');
+  },
+
+  async updateForeshadowing(
+    worldId: string,
+    foreshadowingId: string,
+    revision: string,
+    data: Partial<{
+      title: string;
+      description: string;
+      setupSceneId: string;
+      setupTick: string | undefined;
+      payoffSceneId: string | null | undefined;
+      payoffTick: string | null | undefined;
+      relatedEntityIds: string[];
+      plotlineId: string | null | undefined;
+      status: ForeshadowingStatus;
+    }>
+  ): Promise<Foreshadowing> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/foreshadowings/${foreshadowingId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'if-match': revision },
+      body: JSON.stringify(data),
+    });
+    return handleResponse<Foreshadowing>(res, '更新伏笔失败');
+  },
+
+  async deleteForeshadowing(worldId: string, foreshadowingId: string, revision: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/foreshadowings/${foreshadowingId}`, {
+      method: 'DELETE',
+      headers: { 'if-match': revision },
+    });
+    if (!res.ok) {
+      let msg = '删除伏笔失败';
+      try {
+        const body = await res.json();
+        if (body?.error?.message) msg = body.error.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+  },
+
+  async auditForeshadowings(worldId: string): Promise<ForeshadowingAuditResult> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/foreshadowings/audit`, { cache: 'no-store' });
+    return handleResponse<ForeshadowingAuditResult>(res, '审计伏笔失败');
   },
 
   async reviewSceneContinuity(worldId: string, sceneId: string): Promise<ContinuityReview> {
     const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/scenes/${sceneId}/continuity-review`, { method: 'POST' });
     return handleResponse<ContinuityReview>(res, '连续性审查失败');
+  },
+
+  // Imports
+  async inspectImportZip(file: File | ArrayBuffer): Promise<ImportInspection> {
+    const body = file instanceof File ? await file.arrayBuffer() : file;
+    const res = await fetch(`${API_BASE}/api/v1/imports/inspect.zip`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body,
+    });
+    return handleResponse<ImportInspection>(res, '检查导入 ZIP 包失败');
+  },
+
+  async commitImportZip(file: File | ArrayBuffer): Promise<ImportCommitResult> {
+    const body = file instanceof File ? await file.arrayBuffer() : file;
+    const res = await fetch(`${API_BASE}/api/v1/imports/commit.zip`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body,
+    });
+    return handleResponse<ImportCommitResult>(res, '执行 ZIP 导入失败');
+  },
+
+  async inspectImportJson(bundleJson: string | Record<string, unknown>): Promise<ImportInspection> {
+    const body = typeof bundleJson === 'string' ? bundleJson : JSON.stringify(bundleJson);
+    const res = await fetch(`${API_BASE}/api/v1/imports/inspect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    });
+    return handleResponse<ImportInspection>(res, '检查导入 JSON 失败');
+  },
+
+  async commitImportJson(bundleJson: string | Record<string, unknown>, name?: string): Promise<ImportCommitResult> {
+    const parsedBundle = typeof bundleJson === 'string' ? JSON.parse(bundleJson) : bundleJson;
+    const res = await fetch(`${API_BASE}/api/v1/imports/commit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ bundle: parsedBundle, ...(name ? { name } : {}) }),
+    });
+    return handleResponse<ImportCommitResult>(res, '执行 JSON 导入失败');
+  },
+
+  // Checkpoints
+  async createCheckpoint(worldId: string, label: string, description?: string): Promise<WorldCheckpoint> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/checkpoints`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ label: label.trim(), description: description?.trim() ?? '' }),
+    });
+    return handleResponse<WorldCheckpoint>(res, '创建世界检查点失败');
+  },
+
+  async listCheckpoints(worldId: string): Promise<WorldCheckpoint[]> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/checkpoints`, { cache: 'no-store' });
+    return handleResponse<WorldCheckpoint[]>(res, '获取检查点列表失败');
+  },
+
+  async deleteCheckpoint(worldId: string, checkpointId: string): Promise<void> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/checkpoints/${checkpointId}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) throw new Error('删除检查点失败');
+  },
+
+  async restoreCheckpoint(worldId: string, checkpointId: string): Promise<{ world: World }> {
+    const res = await fetch(`${API_BASE}/api/v1/worlds/${worldId}/checkpoints/${checkpointId}/restore`, {
+      method: 'POST',
+    });
+    return handleResponse<{ world: World }>(res, '从检查点恢复世界失败');
   },
 };

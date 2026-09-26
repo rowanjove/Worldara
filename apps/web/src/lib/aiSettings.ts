@@ -77,8 +77,15 @@ export function saveAiConfig(config: AiModelConfig): void {
   }
 }
 
+function getBackendUrl(): string {
+  if (typeof window !== 'undefined' && (window as unknown as { __WORLDARA_PORT__?: number }).__WORLDARA_PORT__) {
+    return `http://127.0.0.1:${(window as unknown as { __WORLDARA_PORT__?: number }).__WORLDARA_PORT__}`;
+  }
+  return process.env.NEXT_PUBLIC_API_URL ?? 'http://127.0.0.1:4000';
+}
+
 /**
- * 直接调用配置的 OpenAI 兼容 API 发起对话生成
+ * 通过后端统一安全代理调用 AI 接口，避免前端浏览器 CORS 拦截
  */
 export async function callDirectAiApi(
   systemPrompt: string,
@@ -96,25 +103,17 @@ export async function callDirectAiApi(
     throw new Error('未配置 API Key，请在设置中填写或使用离线复制提示词模式');
   }
 
-  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
-
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-  };
-  if (config.apiKey.trim()) {
-    headers['authorization'] = `Bearer ${config.apiKey.trim()}`;
-  }
-
-  const res = await fetch(endpoint, {
+  const proxyEndpoint = `${getBackendUrl()}/api/v1/ai/proxy/chat`;
+  const res = await fetch(proxyEndpoint, {
     method: 'POST',
-    headers,
+    headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
+      baseUrl: config.baseUrl.trim(),
+      apiKey: config.apiKey.trim() || undefined,
       model: config.model.trim() || 'default',
+      systemPrompt,
+      userPrompt,
       temperature: config.temperature ?? 0.3,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
     }),
   });
 
@@ -129,8 +128,8 @@ export async function callDirectAiApi(
     throw new Error(`AI 接口调用失败: ${errDetail}`);
   }
 
-  const data = await res.json();
-  const reply = data?.choices?.[0]?.message?.content;
+  const json = await res.json() as { data?: { content?: string } };
+  const reply = json?.data?.content;
   if (typeof reply !== 'string' || !reply.trim()) {
     throw new Error('AI 未返回有效内容');
   }

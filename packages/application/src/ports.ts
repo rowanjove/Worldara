@@ -87,8 +87,9 @@ export interface WorldRepository extends CalendarRepository, AssetRepository, Va
   updateWorldTime(id: string, expectedRevision: bigint, tick: bigint): Promise<World>;
   createEntity(input: CreateEntityInput, expectedWorldRevision: bigint): Promise<Entity>;
   getEntity(worldId: string, entityId: string): Promise<Entity | null>;
-  listEntities(worldId: string): Promise<Entity[]>;
+  listEntities(worldId: string, options?: import('./temporal-ports').ListEntitiesOptions): Promise<Entity[]>;
   updateEntity(worldId: string, entityId: string, expectedWorldRevision: bigint, patch: Partial<Pick<Entity, 'name' | 'subtitle' | 'parentEntityId' | 'document' | 'documentText' | 'tags'>>, now: Date): Promise<Entity>;
+  deleteEntity(worldId: string, entityId: string, expectedWorldRevision: bigint): Promise<void>;
   createEntityType(input: CreateEntityTypeInput, expectedWorldRevision: bigint): Promise<EntityType>;
   listEntityTypes(worldId: string): Promise<EntityType[]>;
   createEntityTypeVersion(worldId: string, entityTypeId: string, schema: Record<string, unknown>, expectedWorldRevision: bigint, now: Date): Promise<EntityTypeVersion>;
@@ -101,7 +102,10 @@ export interface WorldRepository extends CalendarRepository, AssetRepository, Va
   updateMapLayer(worldId: string, mapId: string, layerId: string, patch: Partial<Pick<MapLayer, 'name' | 'kind' | 'sortOrder' | 'visible' | 'opacity' | 'style'>>, expectedWorldRevision: bigint, now: Date): Promise<MapLayer>;
   createMapFeature(input: { id: string; worldId: string; mapId: string; layerId?: string; entityId?: string; kind: MapFeature['kind']; geometry: Record<string, unknown>; properties: Record<string, unknown>; validFromTick?: bigint; validToTick?: bigint; now: Date }, expectedWorldRevision: bigint): Promise<MapFeature>;
   createMapFeatures(inputs: Array<{ id: string; worldId: string; mapId: string; layerId?: string; entityId?: string; kind: MapFeature['kind']; geometry: Record<string, unknown>; properties: Record<string, unknown>; validFromTick?: bigint; validToTick?: bigint; now: Date }>, expectedWorldRevision: bigint): Promise<MapFeature[]>;
+  replaceMapFeatures(inputs: Array<{ id: string; worldId: string; mapId: string; layerId?: string; entityId?: string; kind: MapFeature['kind']; geometry: Record<string, unknown>; properties: Record<string, unknown>; validFromTick?: bigint; validToTick?: bigint; now: Date }>, expectedWorldRevision: bigint): Promise<MapFeature[]>;
   listMapFeatures(worldId: string, mapId: string): Promise<MapFeature[]>;
+  deleteMapFeature(worldId: string, mapId: string, featureId: string, expectedWorldRevision: bigint): Promise<void>;
+  deleteMap(worldId: string, mapId: string, expectedWorldRevision: bigint): Promise<void>;
 }
 
 export interface RevisionRecord {

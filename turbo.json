@@ -3,7 +3,8 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".next/**"]
+      "env": ["NEXT_EXPORT", "TAURI_ENV_PLATFORM", "NEXT_PUBLIC_API_URL"],
+      "outputs": ["dist/**", ".next/**", "out/**"]
     },
     "check": {
       "dependsOn": ["^build", "build"],

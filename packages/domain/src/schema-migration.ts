@@ -7,6 +7,8 @@ export type SchemaMigrationOp =
   | { op: 'MapEnum'; field: string; mapping: Record<string, string> }
   | { op: 'ChangeType'; field: string; value_type: FieldValueType };
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function applySchemaMigrations(schema: Record<string, unknown>, operations: SchemaMigrationOp[]): Record<string, unknown> {
   const parsed = parseFieldSchema(schema);
   if (parsed.issues.length) throw new DomainError('VALIDATION_ERROR', 'Cannot migrate an invalid entity type schema', { issues: parsed.issues });
@@ -16,6 +18,7 @@ export function applySchemaMigrations(schema: Record<string, unknown>, operation
     if (operation.op === 'RenameField') {
       const field = fields.find((item) => item.key === operation.from);
       if (!field) throw new DomainError('VALIDATION_ERROR', 'RenameField source does not exist', { from: operation.from });
+      if (FORBIDDEN_KEYS.has(operation.to)) throw new DomainError('VALIDATION_ERROR', 'RenameField target key is forbidden', { to: operation.to });
       if (!/^[A-Za-z_][A-Za-z0-9_-]{0,99}$/.test(operation.to)) throw new DomainError('VALIDATION_ERROR', 'RenameField target key is invalid', { to: operation.to });
       if (fields.some((item) => item.key === operation.to)) throw new DomainError('VALIDATION_ERROR', 'RenameField target already exists', { to: operation.to });
       field.key = operation.to;
@@ -57,4 +60,33 @@ export function applySchemaMigrations(schema: Record<string, unknown>, operation
     })),
     migrations: history,
   };
+}
+
+export function applyDocumentMigrations(document: Record<string, unknown>, operations: SchemaMigrationOp[]): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...document };
+  for (const operation of operations) {
+    if (operation.op === 'RenameField') {
+      if (FORBIDDEN_KEYS.has(operation.to) || FORBIDDEN_KEYS.has(operation.from)) continue;
+      if (Object.prototype.hasOwnProperty.call(result, operation.from)) {
+        result[operation.to] = result[operation.from];
+        delete result[operation.from];
+      }
+    } else if (operation.op === 'SetDefault') {
+      if (FORBIDDEN_KEYS.has(operation.field)) continue;
+      if (result[operation.field] === undefined || result[operation.field] === null || result[operation.field] === '') {
+        result[operation.field] = typeof operation.value === 'object' && operation.value !== null
+          ? structuredClone(operation.value)
+          : operation.value;
+      }
+    } else if (operation.op === 'MapEnum') {
+      if (FORBIDDEN_KEYS.has(operation.field)) continue;
+      const currentVal = result[operation.field];
+      if (typeof currentVal === 'string' && Object.prototype.hasOwnProperty.call(operation.mapping, currentVal)) {
+        result[operation.field] = operation.mapping[currentVal];
+      } else if (Array.isArray(currentVal)) {
+        result[operation.field] = currentVal.map((item) => (typeof item === 'string' && Object.prototype.hasOwnProperty.call(operation.mapping, item) ? operation.mapping[item] : item));
+      }
+    }
+  }
+  return result;
 }

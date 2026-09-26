@@ -5,15 +5,20 @@ import type { CreateClaimInput, CreateEventInput, CreateFactInput, CreateRelatio
 export class TemporalApplicationService {
   constructor(private readonly repository: TemporalRepository, private readonly ids: IdGenerator, private readonly clock: Clock) {}
 
-  async listFacts(worldId: string): Promise<Fact[]> { await this.requireWorld(worldId); return this.repository.listFacts(worldId); }
+  async listFacts(worldId: string, options?: import('./temporal-ports').ListFactsOptions): Promise<Fact[]> { await this.requireWorld(worldId); return this.repository.listFacts(worldId, options); }
   async listRelationTypes(worldId: string): Promise<RelationType[]> { await this.requireWorld(worldId); return this.repository.listRelationTypes(worldId); }
-  async listRelations(worldId: string): Promise<Relation[]> { await this.requireWorld(worldId); return this.repository.listRelations(worldId); }
-  async listEvents(worldId: string): Promise<WorldEvent[]> { await this.requireWorld(worldId); return this.repository.listEvents(worldId); }
+  async listRelations(worldId: string, options?: import('./temporal-ports').ListRelationsOptions): Promise<Relation[]> { await this.requireWorld(worldId); return this.repository.listRelations(worldId, options); }
+  async listEvents(worldId: string, options?: import('./temporal-ports').ListEventsOptions): Promise<WorldEvent[]> { await this.requireWorld(worldId); return this.repository.listEvents(worldId, options); }
 
   async getTimeline(worldId: string, fromTick: bigint, toTick: bigint, options?: { canonStatus?: 'canon' | 'pending' | 'retconned' | 'draft' | 'all' }): Promise<{ facts: Fact[]; relations: Relation[]; events: WorldEvent[] }> {
     if (fromTick >= toTick) throw new DomainError('VALIDATION_ERROR', 'Timeline range must be non-empty');
-    const [facts, relations, events] = await Promise.all([this.listFacts(worldId), this.listRelations(worldId), this.listEvents(worldId)]);
+    await this.requireWorld(worldId);
     const targetStatus = options?.canonStatus ?? 'canon';
+    const [facts, relations, events] = await Promise.all([
+      this.repository.listFacts(worldId, { fromTick, toTick, canonStatus: targetStatus }),
+      this.repository.listRelations(worldId, { fromTick, toTick, canonStatus: targetStatus }),
+      this.repository.listEvents(worldId, { fromTick, toTick, canonStatus: targetStatus }),
+    ]);
     const statusFilter = (status: import('@world-codex/domain').CanonStatus): boolean => {
       if (targetStatus === 'all') return true;
       if (targetStatus === 'canon') return status === 'canon' || status === 'pending';
@@ -30,8 +35,16 @@ export class TemporalApplicationService {
   async getNeighborhood(worldId: string, entityId: string, depth = 1, atTick = 0n): Promise<{ entities: Entity[]; relations: Relation[] }> {
     if (!Number.isInteger(depth) || depth < 0 || depth > 2) throw new DomainError('VALIDATION_ERROR', 'depth must be between 0 and 2');
     await this.requireWorld(worldId);
-    const [entities, relations] = await Promise.all([this.repository.listEntities(worldId), this.repository.listRelations(worldId)]);
-    if (!entities.some((entity) => entity.id === entityId)) throw new DomainError('NOT_FOUND', 'Entity not found', { entityId });
+    const targetEntity = this.repository.getEntity
+      ? await this.repository.getEntity(worldId, entityId)
+      : (await this.repository.listEntities(worldId)).find((e) => e.id === entityId);
+    if (!targetEntity) throw new DomainError('NOT_FOUND', 'Entity not found', { entityId });
+
+    if (depth === 0) {
+      return { entities: [targetEntity], relations: [] };
+    }
+
+    const relations = await this.repository.listRelations(worldId, { atTick, canonStatus: 'canon' });
     const activeRelations = relations.filter((relation) =>
       (relation.canonStatus === 'canon' || relation.canonStatus === 'pending') &&
       (relation.validFromTick === undefined || atTick >= relation.validFromTick) &&
@@ -47,7 +60,12 @@ export class TemporalApplicationService {
       }
       frontier = next; if (!frontier.length) break;
     }
-    return { entities: entities.filter((entity) => selected.has(entity.id)), relations: activeRelations.filter((relation) => selected.has(relation.sourceEntityId) && selected.has(relation.targetEntityId)) };
+    const relevantRelations = activeRelations.filter((relation) => selected.has(relation.sourceEntityId) && selected.has(relation.targetEntityId));
+    const entities = await this.repository.listEntities(worldId, { entityIds: Array.from(selected) });
+    return {
+      entities: entities.filter((entity) => selected.has(entity.id)),
+      relations: relevantRelations,
+    };
   }
 
   async createFact(worldId: string, input: Omit<CreateFactInput, 'id' | 'worldId'>, expectedWorldRevision: bigint): Promise<Fact> {

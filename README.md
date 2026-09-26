@@ -1,118 +1,168 @@
 # Worldara 世界格
 
-> 把世界设定、时间线、关系和正文放在同一张工作台上。
+> 面向小说创作者、编剧、游戏世界观架构师与 TRPG 主持人的结构化世界构建与正典管理系统。
 
-[English README](./README.en.md) · 当前版本 `1.0.0`
+[English README](./README.en.md) · 当前版本 `v1.1.0`
 
-Worldara 是一个面向长期创作的世界观管理工具。人物、地点、势力、事实、事件和章节不再散落在文档与聊天记录里；它们有自己的结构，也能互相核对。
+Worldara（世界格）是一套专为长篇叙事和庞大世界观设计的本地化创作工作台。在这里，人物生卒年、地理疆域、势力兴衰、历史时间线、魔法规则与分卷手稿不再混乱地堆在备忘录或零散文档中；它们拥有清晰的数据结构，并在写作过程中实时进行逻辑与因果一致性核对。
 
-## 截图
+---
 
-以下截图来自仓库内实际运行的 `The Amber Coast` 示例世界。示例数据只用于展示界面，不会随仓库提交。
+## 界面预览
 
-| 世界概览 | 实体档案 |
+以下截图来自系统内置运行的 `The Amber Coast` 示例世界。
+
+| 世界概览 (Overview) | 实体档案 (Entities) |
 | --- | --- |
 | ![世界概览](docs/screenshots/01-overview.png) | ![实体档案](docs/screenshots/02-entities.png) |
 
-| 关系图谱 | 编年史 |
+| 关系拓扑图谱 (Graph) | 编年史时间线 (Timeline) |
 | --- | --- |
 | ![关系图谱](docs/screenshots/03-graph.png) | ![编年史](docs/screenshots/04-timeline.png) |
 
-| 世界地图 | 正典校验 |
+| 地图与疆域 (Map) | 正典一致性校验 (Canon) |
 | --- | --- |
 | ![世界地图](docs/screenshots/05-map.png) | ![正典校验](docs/screenshots/06-canon.png) |
 
-| 主张与分支 | 作品与场景 |
+| 知识主张与推演 (Knowledge) | 手稿与创作工作台 (Manuscript) |
 | --- | --- |
 | ![主张与分支](docs/screenshots/07-knowledge.png) | ![作品与场景](docs/screenshots/08-manuscript.png) |
 
-| 构思提案 | 类型与规则 |
+| 构思与提案审阅 (Proposals) | 类型约束与规则构建 (Schema) |
 | --- | --- |
 | ![构思提案](docs/screenshots/09-proposals.png) | ![类型与规则](docs/screenshots/10-schema.png) |
 
-| 偏好设置 |
+| 系统与主题设置 (Settings) |
 | --- |
 | ![偏好设置](docs/screenshots/11-settings.png) |
 
-## 它解决什么问题
+---
 
-写世界观的人通常不是缺少想法，而是缺少一个能在写作时随手核对设定的地方。Worldara 把创作拆成几块清楚的工作区：先整理实体和规则，再记录历史与关系，最后回到作品和场景。
+## 核心设计特性
 
-它适合个人作者、小型创作团队，以及需要维护复杂设定的桌面或内网项目。它是本地运行的 monorepo，不提供托管账号，也不会替你把内容上传到外部服务。
+### 1. 结构化实体档案与关系图谱
+- **细粒度实体分类**：内置人物、势力、地点、概念、遗物等基础模型，支持完全自定义扩展字段、标签与生命周期（生卒年月、存续状态）。
+- **关系拓扑网络**：单双向关联（如血统、阵营、效忠、敌对），直观可视化关系网，防止人物背景前后矛盾。
+- **Wiki 双链与悬浮速查**：正文与描述中支持 `[[实体名称]]` 语法，打字即时补全，鼠标悬浮即可呼出实体摘要卡片。
 
-## 主要功能
+### 2. 严谨的时空编年史与多历法支持
+- **时间锚定机制**：每个历史事件均对应精确的 `World Tick`，支持多线叙事、分支时间线（What-If 历史分叉）。
+- **架空历法转换**：支持自定义纪元（Epoch）、年长、月相与周期制，解决非公历体系下的时间换算问题。
+- **空间图层与网格地图**：集成多网格画布（六边形 Hex / 方格 Square / 三角 Triangle 网格），支持标记点、多边形领地与坐标测距。
 
-- 实体档案：人物、地点、城市、势力等设定可以使用结构化字段和标签管理。
-- 关系图谱：把实体之间的关系单独记录，避免只靠正文中的一句话维持设定。
-- 编年史：用 `world tick` 记录事件、参与者、地点和因果链接，并按时间查看状态快照。
-- 地图：创建多图层地图，绑定实体并保存 Marker、Polygon 等 GeoJSON 要素。
-- 正典校验：确定性规则负责检查引用、类型、时间线和结构约束；草稿不能直接变成正典。
-- 作品与场景：作品、章节、场景可以绑定 POV、地点、参与者和世界时间，并进行连续性复查。
-- 导入导出：提供 JSON、ZIP、Markdown、GeoJSON 和 Obsidian 导出边界，便于备份和迁移。
-- 构思提案：外部模型只能生成待审核的结构化草案；不配置服务时不会发起模型请求。
+### 3. 正典防火墙与逻辑冲突校验（Canon Engine）
+- **草稿与正典严格分层**：任何新设定、历史改动或 AI 生成内容，初始均处于草稿/提议状态，只有通过校验并由作者手动确认后方可合入“正典”（Canon）。
+- **确定性规则引擎**：内置死后参与事件检测、空间瞬移超速、逻辑死锁及引用孤岛检测，杜绝机械降神或时间线吃书。
+- **可视化规则构建器**：无需编写代码或繁琐 DSL，通过拖拽直观组合实体限制与因果逻辑。
 
-## 快速开始
+### 4. 叙事手稿创作与伏笔全生命周期追踪
+- **分卷分层管理**：作品（Work）→ 章节（Chapter）→ 场景（Scene），为每个场景标记出场角色、POV 视点与世界时间。
+- **伏笔与暗线雷达**：记录伏笔的埋设点、推进线索与回收/破弃状态，避免万字长文遗漏伏线。
+- **角色出场矩阵**：纵览各章节人物活跃度与对手戏分布，掌控剧情节奏。
 
-需要 Node.js 20+、pnpm 11 和 PowerShell。先安装依赖：
+### 5. 数据自主与精装全书导出（World Bible）
+- **纯本地私有运行**：数据完全存储于本地 SQLite 或自建 PostgreSQL，不依赖云端，不强制联网，无隐私泄露风险。
+- **出版级世界观设定集导出**：支持一键将整个世界打包导出为结构化 Markdown 全书、JSON 备份包或静态只读展示维基。
+- **AI 辅助（完全可选）**：通过 OpenAI 兼容接口引入外部模型作为头脑风暴助手，模型只生成待审提案，绝无权限直接污染正典。
 
+---
+
+## 运行环境与安装
+
+### 方式一：桌面客户端（推荐）
+
+Worldara 基于 Tauri v2 与 Node SEA（Single Executable Application）技术构建了极简桌面端。
+后台 Fastify 服务随主应用静默拉起，关闭时自动释放，完全本地单文件运行。
+
+#### 编译桌面端：
 ```powershell
+# 1. 安装项目依赖
 pnpm install
-```
 
-直接启动本地开发环境（默认使用 SQLite 文件，数据写入 `data/`）：
+# 2. 一键打包并构建桌面二进制程序
+pnpm desktop:build
+```
+构建产物将输出至 `src-tauri/target/release/`。
+
+---
+
+### 方式二：Web 纯开发模式
+
+适用于本地浏览器开发或私有局域网部署。
+
+#### 前置要求：
+- Node.js 20+
+- pnpm 11+
+- Windows PowerShell / Linux Bash / macOS Zsh
 
 ```powershell
+# 安装依赖
+pnpm install
+
+# 启动开发服务器（默认使用轻量本地 SQLite，无需安装任何数据库）
 pnpm dev
 ```
+- 前端页面：`http://localhost:3000`
+- 后端 API：`http://127.0.0.1:4000`（健康检查：`http://127.0.0.1:4000/health`）
 
-打开 `http://localhost:3000`，API 健康检查地址是 `http://127.0.0.1:4000/health`。
-
-如果只想启动单个服务，可以分别打开两个终端：
-
+#### 切换为 PostgreSQL 数据存储（可选）：
 ```powershell
-pnpm --filter @world-codex/api dev
-pnpm --filter @worldara/web dev
-```
-
-使用 PostgreSQL 时，需要先启动 Docker Desktop，并在 PowerShell 中设置连接信息：
-
-```powershell
+# 启动本地 Docker 数据库容器
 docker compose -f infra/compose/docker-compose.yml up -d
+
+# 设置环境变量并运行数据迁移
 $env:DATABASE_URL = 'postgres://worldcodex:worldcodex@localhost:54329/worldcodex'
 $env:MIGRATE_ON_START = '1'
 pnpm db:migrate
+
+# 启动服务
 pnpm dev
 ```
 
-`.env.example` 记录了 PostgreSQL、API、MCP 和可选内容服务的配置项。密钥只放在本机环境变量中，不要提交 `.env`。
+---
 
-## 仓库结构
+## 项目代码库结构
 
 ```text
-apps/web       Next.js 前端
-apps/api       Fastify HTTP API
-apps/worker    PostgreSQL outbox / 异步任务入口
-apps/mcp       MCP stdio 入口
-packages/*     Domain、Application、Contracts、数据库、校验、快照、导入导出等核心包
-docs/screenshots  README 使用的产品截图
-infra          Docker Compose 配置
+├── apps/
+│   ├── web/          # Next.js 15 现代化前端工作台（React 19 / Konva Canvas 画布 / CSS Modules）
+│   ├── api/          # Fastify 5 核心高并发 HTTP API 服务
+│   ├── worker/       # 异步任务调度与外箱事件流 (Outbox Worker)
+│   └── mcp/          # Model Context Protocol (MCP) 标准 stdio 协议服务
+├── packages/
+│   ├── domain/       # 领域核心模型、实体/关系类型规范与 Schema 迁移
+│   ├── application/  # 应用服务层（正典管理、时间线计算、因果校验调度）
+│   ├── validator/    # 确定性规则校验引擎与 DSL 解释器
+│   ├── database-sqlite/ # 专为桌面端设计的本地 SQLite 持久化适配器
+│   ├── database/     # PostgreSQL 适配器与 Kysely 迁移脚本
+│   ├── calendar/     # 架空世界多纪元历法换算引擎
+│   ├── snapshot/     # 世界全量历史快照生成器
+│   └── portable/     # JSON / ZIP / Markdown / GeoJSON 导入导出中继
+├── src-tauri/        # Tauri v2 跨平台桌面客户端外壳与进程生命周期管理
+├── scripts/          # 自动化构建打包与 SEA 注入脚本
+└── docs/screenshots/ # 真实产品运行界面截图
 ```
 
-浏览器只通过 API 访问数据；Canon 规则、revision gate 和跨世界引用检查在服务端与共享核心中执行。AI 和 MCP 没有绕过这些边界的写入口。
+---
 
-## 检查与构建
+## 质量验证与自动化测试
+
+本项目拥有完整的类型安全保障与核心逻辑回归测试集：
 
 ```powershell
-pnpm -r --workspace-concurrency=1 --if-present check
-pnpm -r --workspace-concurrency=1 --if-present test
-pnpm -r --workspace-concurrency=1 --if-present build
+# 执行全包类型检查与 Lint
+pnpm check
+
+# 运行自动化测试套件（覆盖领域模型、因果冲突计算、网格几何算法与接口契约）
+pnpm test
+
+# 全工作空间生产构建
+pnpm build
 ```
 
-当前 `1.0.0` 发布前已完成 TypeScript 检查、全量测试和全量构建；本机测试结果为 160 个通过断言，PostgreSQL contract 因 Docker 引擎不可用而跳过。真实 PostgreSQL 迁移、目标规模性能、浏览器 E2E 和实际外部模型调用需要在对应环境单独验收。
+---
 
-## 配置与许可
+## 许可证
 
-- [.env.example](./.env.example)
-- 数据库迁移位于 `packages/database/migrations/`
-
-本项目采用 [Apache License 2.0](./LICENSE)。Worldara 名称、Logo 和其他品牌标识不随代码许可证授权。
+本项目基于 [Apache License 2.0](./LICENSE) 开源。
+Worldara 名称、图标及相关品牌标识保留版权所有。

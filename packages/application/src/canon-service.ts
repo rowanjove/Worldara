@@ -65,7 +65,7 @@ const transitions: Record<CanonStatus, CanonStatus[]> = {
   pending: ['canon', 'draft', 'archived'],
   canon: ['retconned', 'archived'],
   retconned: ['archived'],
-  archived: [],
+  archived: ['draft'],
 };
 
 export class CanonApplicationService {

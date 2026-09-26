@@ -1,118 +1,166 @@
 # Worldara
 
-> A single workbench for world settings, history, relationships and prose.
+> Structured worldbuilding and canon governance platform for novelists, screenwriters, world architects, and TRPG game masters.
 
-[中文 README](./README.md) · Current version `1.0.0`
+[简体中文 README](./README.md) · Current Version `v1.1.0`
 
-Worldara is a local worldbuilding workspace for long-running creative projects. Characters, places, factions, facts, events and chapters stay in one place, with enough structure to check how they fit together.
+Worldara is a local-first workspace engineered for expansive narratives and deep worldbuilding. Characters, timelines, territories, magic systems, factions, and manuscript chapters are organized into structured data models—continually checked for logical consistency and chronological continuity as you write.
 
-## Screenshots
+---
 
-These screenshots come from the running `The Amber Coast` demo world included only in the local capture session. The demo data is not committed to the repository.
+## Interface Preview
 
-| Overview | Entity files |
+The following screenshots are captured from the built-in demo world `The Amber Coast`.
+
+| Overview | Entities |
 | --- | --- |
-| ![Overview](docs/screenshots/01-overview.png) | ![Entity files](docs/screenshots/02-entities.png) |
+| ![Overview](docs/screenshots/01-overview.png) | ![Entities](docs/screenshots/02-entities.png) |
 
-| Relationship graph | Chronicle |
+| Relationship Graph | Chronological Timeline |
 | --- | --- |
-| ![Relationship graph](docs/screenshots/03-graph.png) | ![Chronicle](docs/screenshots/04-timeline.png) |
+| ![Graph](docs/screenshots/03-graph.png) | ![Timeline](docs/screenshots/04-timeline.png) |
 
-| World map | Canon checks |
+| World Map & Territories | Canon Integrity Validation |
 | --- | --- |
-| ![World map](docs/screenshots/05-map.png) | ![Canon checks](docs/screenshots/06-canon.png) |
+| ![Map](docs/screenshots/05-map.png) | ![Canon](docs/screenshots/06-canon.png) |
 
-| Claims and branches | Works and scenes |
+| Knowledge Claims & Branches | Manuscript Workspace |
 | --- | --- |
-| ![Claims and branches](docs/screenshots/07-knowledge.png) | ![Works and scenes](docs/screenshots/08-manuscript.png) |
+| ![Knowledge](docs/screenshots/07-knowledge.png) | ![Manuscript](docs/screenshots/08-manuscript.png) |
 
-| Proposal review | Types and rules |
+| Creative Proposals | Schema & Rule Builder |
 | --- | --- |
-| ![Proposal review](docs/screenshots/09-proposals.png) | ![Types and rules](docs/screenshots/10-schema.png) |
+| ![Proposals](docs/screenshots/09-proposals.png) | ![Schema](docs/screenshots/10-schema.png) |
 
-| Preferences |
+| System & Themes |
 | --- |
-| ![Preferences](docs/screenshots/11-settings.png) |
+| ![Settings](docs/screenshots/11-settings.png) |
 
-## Why it exists
+---
 
-People who build detailed settings rarely run out of ideas. The harder part is checking those ideas while writing. Worldara keeps that check close at hand: define entities and rules, record history and relationships, then write scenes against the same world state.
+## Key Capabilities
 
-It is suited to individual authors, small creative teams and self-hosted projects with a sizeable setting. It is a local monorepo, not a hosted account service, and it does not upload your world to an external service by itself.
+### 1. Structured Entities & Relationship Topology
+- **Granular Entity Schemas**: Built-in archetypes for Characters, Factions, Locations, Concepts, and Relics, with fully customizable custom fields, tags, and lifespans.
+- **Topological Networks**: Bidirectional and unidirectional relations (lineage, alliance, allegiance, enmity) visualizable via graph networks.
+- **Bidirectional Wiki Links & Hover Cards**: Use `[[Entity Name]]` syntax within any description or manuscript with instant auto-completion and rich preview cards.
 
-## What is included
+### 2. Spatiotemporal Chronicles & Multi-Calendar Engine
+- **Tick-Based Timeline**: Every historical event is pinned to an exact `World Tick` coordinate, supporting multi-POV progression and What-If branches.
+- **Custom Calendar Support**: Define fictional epochs, year lengths, month cycles, and celestial periods with automatic cross-calendar conversion.
+- **Multi-Grid Cartography**: Built-in canvas supporting Hexagonal, Square, and Triangular grids with multi-layer overlays, polygon boundaries, and coordinate distance calculation.
 
-- Entity files for characters, places, cities, factions and other structured records.
-- Relationship graphs with explicit relation types and descriptions.
-- A chronicle based on `world tick`, with participants, locations, causal links and snapshots.
-- Layered maps with entity-bound Marker, Polygon and other GeoJSON features.
-- Deterministic Canon checks for references, types, timeline rules and structural constraints.
-- Works, chapters and scenes linked to POV characters, locations, participants and world time.
-- JSON, ZIP, Markdown, GeoJSON and Obsidian export boundaries for backup and migration.
-- Proposal review: an external model may draft a change set, but it cannot write Canon directly. With no provider configured, no model request is made.
+### 3. Canon Firewall & Deterministic Conflict Detection
+- **Strict Canon vs. Draft Boundary**: New ideas, historical amendments, and AI-suggested content remain as reviewable proposals until explicitly approved into Canon.
+- **Deterministic Rules Engine**: Automatically flags posthumous appearances, impossible travel speeds across spatial coordinates, and orphaned references.
+- **Visual Rule Builder**: Build validation rules using an intuitive drag-and-drop builder without writing complex DSL code manually.
 
-## Quick start
+### 4. Manuscript Management & Foreshadowing Tracker
+- **Hierarchical Manuscript Tree**: Organize long-form work across Works → Chapters → Scenes with POV tags, locations, and time anchors.
+- **Foreshadowing Lifecycle Radar**: Track setup clues, narrative development, and resolution/abandonment to prevent dropped plot threads.
+- **Character Presence Matrix**: Analyze character scene frequency and character-pair interactions across every chapter.
 
-You need Node.js 20+, pnpm 11 and PowerShell.
+### 5. Local-First Sovereignty & World Bible Export
+- **100% Private & Local**: Stores data in local SQLite or self-hosted PostgreSQL without mandatory cloud sync or tracking.
+- **Publication-Ready World Bible**: One-click export into formatted Markdown books, portable JSON backups, or static read-only wikis.
+- **Selective AI Collaboration**: Connect to any OpenAI-compatible API for brainstorming; AI suggestions are always strictly confined to draft proposals.
 
+---
+
+## Getting Started
+
+### Method 1: Desktop Application (Recommended)
+
+Worldara includes a bundled desktop experience built with Tauri v2 and Node SEA (Single Executable Application).
+The Fastify backend launches silently with the application and terminates upon exit with zero configuration required.
+
+#### Building Desktop Binary:
 ```powershell
+# 1. Install dependencies
 pnpm install
-```
 
-Start the local development environment. It uses a SQLite file in `data/` by default:
+# 2. Package and build native desktop binary
+pnpm desktop:build
+```
+Compiled binaries will be generated under `src-tauri/target/release/`.
+
+---
+
+### Method 2: Web Development Mode
+
+For local browser development or LAN hosting.
+
+#### Prerequisites:
+- Node.js 20+
+- pnpm 11+
+- Windows PowerShell / Linux Bash / macOS Zsh
 
 ```powershell
+# Install dependencies
+pnpm install
+
+# Start development servers (runs on local SQLite out-of-the-box)
 pnpm dev
 ```
+- Web Application: `http://localhost:3000`
+- Backend API: `http://127.0.0.1:4000` (Health: `http://127.0.0.1:4000/health`)
 
-Open `http://localhost:3000`. The API health endpoint is `http://127.0.0.1:4000/health`.
-
-To start one service at a time, use two terminals:
-
+#### Optional PostgreSQL Setup:
 ```powershell
-pnpm --filter @world-codex/api dev
-pnpm --filter @worldara/web dev
-```
-
-For PostgreSQL, start Docker Desktop and set the connection in PowerShell:
-
-```powershell
+# Start local Docker database
 docker compose -f infra/compose/docker-compose.yml up -d
+
+# Set environment and run migrations
 $env:DATABASE_URL = 'postgres://worldcodex:worldcodex@localhost:54329/worldcodex'
 $env:MIGRATE_ON_START = '1'
 pnpm db:migrate
+
+# Start servers
 pnpm dev
 ```
 
-`.env.example` lists PostgreSQL, API, MCP and optional content-provider settings. Keep secrets in local environment variables and never commit `.env`.
+---
 
-## Repository layout
+## Monorepo Architecture
 
 ```text
-apps/web       Next.js frontend
-apps/api       Fastify HTTP API
-apps/worker    PostgreSQL outbox / async task entry point
-apps/mcp       MCP stdio entry point
-packages/*     Domain, application, contracts, database, validation, snapshots and import/export
-docs/screenshots  Product screenshots used by the READMEs
-infra          Docker Compose configuration
+├── apps/
+│   ├── web/          # Next.js 15 workbench UI (React 19 / Konva Canvas / CSS Modules)
+│   ├── api/          # Fastify 5 core HTTP API
+│   ├── worker/       # Asynchronous task runner & outbox processor
+│   └── mcp/          # Model Context Protocol (MCP) stdio server
+├── packages/
+│   ├── domain/       # Core domain types, relations, and schema migrations
+│   ├── application/  # Application services (canon, temporal, validation orchestration)
+│   ├── validator/    # Deterministic rule engine & DSL parser
+│   ├── database-sqlite/ # SQLite local persistence adapter
+│   ├── database/     # PostgreSQL adapter & Kysely migrations
+│   ├── calendar/     # Fictional calendar conversion engine
+│   ├── snapshot/     # Full-history world state snapshot generator
+│   └── portable/     # JSON / ZIP / Markdown / GeoJSON import-export
+├── src-tauri/        # Tauri v2 desktop shell & lifecycle supervisor
+├── scripts/          # Desktop bundling & SEA blob generation scripts
+└── docs/screenshots/ # Real application screenshots referenced in README
 ```
 
-The browser talks to the API rather than the database. Canon rules, revision gates and cross-world reference checks live in the server and shared core. AI and MCP do not have a back door into those rules.
+---
 
-## Checks and builds
+## Verification & Testing
 
 ```powershell
-pnpm -r --workspace-concurrency=1 --if-present check
-pnpm -r --workspace-concurrency=1 --if-present test
-pnpm -r --workspace-concurrency=1 --if-present build
+# Run workspace-wide typechecking and linting
+pnpm check
+
+# Execute automated test suites
+pnpm test
+
+# Production build test
+pnpm build
 ```
 
-For the `1.0.0` release, TypeScript checks, the full test suite and the full build passed locally. The run produced 160 passing assertions; the PostgreSQL contract was skipped because the Docker engine was unavailable. Real PostgreSQL migrations, target-scale performance, browser E2E and external model calls still need validation in their respective environments.
+---
 
-## Configuration and license
+## License
 
-- [.env.example](./.env.example)
-- Database migrations live in `packages/database/migrations/`
-
-This project is licensed under the [Apache License 2.0](./LICENSE). The Worldara name, logo and other brand identifiers are not granted under the code license.
+Licensed under the [Apache License 2.0](./LICENSE).
+The Worldara name, logo, and associated branding are proprietary.

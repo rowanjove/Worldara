@@ -127,7 +127,7 @@ function requestId(request: FastifyRequest): string { return request.id; }
 
 function pageEnvelope<T extends { id: string }>(items: T[], query: PageQuery): { data: T[]; page: { limit: number; nextCursor: string | null } } {
   const limit = query.limit === undefined ? 100 : Number(query.limit);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new DomainError('VALIDATION_ERROR', 'limit must be an integer between 1 and 500');
+  if (!Number.isInteger(limit) || limit < 1 || limit > 2000) throw new DomainError('VALIDATION_ERROR', 'limit must be an integer between 1 and 2000');
   const ordered = [...items].sort((left, right) => left.id.localeCompare(right.id));
   let start = 0;
   if (query.cursor !== undefined) {
@@ -149,6 +149,7 @@ export function createApp(
   proposalProvider?: ProposalProvider,
   proposalStore?: ProposalRepository,
   validateWorldIncrementalState?: (worldId: string, changeSet: ChangeSet) => Promise<IncrementalValidationResult>,
+  checkpointDirectory?: string,
 ): FastifyInstance {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024 });
   app.addContentTypeParser('application/zip', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
@@ -182,7 +183,80 @@ export function createApp(
     return proposal;
   }
 
-  const allowedOrigins = new Set((process.env.WORLD_CODEX_WEB_ORIGINS ?? process.env.WORLD_CODEX_WEB_ORIGIN ?? 'http://localhost:3000,http://127.0.0.1:3000').split(',').map((origin) => origin.trim()).filter(Boolean));
+  interface CheckpointRecord {
+    id: string;
+    worldId: string;
+    label: string;
+    description: string;
+    revision: string;
+    stats: {
+      entities: number;
+      facts: number;
+      relations: number;
+      events: number;
+      maps: number;
+      features: number;
+    };
+    bundleJson?: string;
+    bundleZip?: string;
+    createdAt: string;
+  }
+  const checkpoints = new Map<string, CheckpointRecord>();
+  const checkpointDir = checkpointDirectory ?? process.env.WORLD_CODEX_CHECKPOINT_DIR;
+
+  function resolveCheckpointPath(worldId: string, checkpointId: string): string {
+    if (!checkpointDir) throw new Error('Checkpoint directory not configured');
+    const base = path.resolve(checkpointDir);
+    const target = path.resolve(base, worldId, `${checkpointId}.json`);
+    if (!target.startsWith(base + path.sep)) {
+      throw new DomainError('VALIDATION_ERROR', 'Invalid checkpoint path');
+    }
+    return target;
+  }
+
+  async function persistCheckpoint(cp: CheckpointRecord): Promise<void> {
+    if (!checkpointDir) return;
+    const target = resolveCheckpointPath(cp.worldId, cp.id);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, JSON.stringify(cp), 'utf-8');
+  }
+
+  async function removeCheckpointFile(worldId: string, checkpointId: string): Promise<void> {
+    if (!checkpointDir) return;
+    try {
+      const target = resolveCheckpointPath(worldId, checkpointId);
+      await fs.unlink(target);
+    } catch (err) {
+      if ((err as { code?: string }).code !== 'ENOENT') throw err;
+    }
+  }
+
+  async function loadCheckpointsForWorld(worldId: string): Promise<void> {
+    if (!checkpointDir) return;
+    try {
+      const base = path.resolve(checkpointDir);
+      const worldDir = path.resolve(base, worldId);
+      if (!worldDir.startsWith(base + path.sep)) return;
+      const entries = await fs.readdir(worldDir);
+      for (const entry of entries) {
+        if (!entry.endsWith('.json')) continue;
+        const id = entry.slice(0, -5);
+        if (!checkpoints.has(id)) {
+          const content = await fs.readFile(path.join(worldDir, entry), 'utf-8');
+          const cp = JSON.parse(content) as CheckpointRecord;
+          if (cp && cp.id === id && cp.worldId === worldId) {
+            checkpoints.set(cp.id, cp);
+          }
+        }
+      }
+    } catch (err) {
+      if ((err as { code?: string }).code !== 'ENOENT') {
+        app.log.warn({ err, worldId }, 'Failed to load checkpoints from disk');
+      }
+    }
+  }
+
+  const allowedOrigins = new Set((process.env.WORLD_CODEX_WEB_ORIGINS ?? process.env.WORLD_CODEX_WEB_ORIGIN ?? 'http://localhost:3000,http://127.0.0.1:3000,http://tauri.localhost,tauri://localhost,http://localhost:1420').split(',').map((origin) => origin.trim()).filter(Boolean));
   app.addHook('onRequest', async (request, reply) => {
     const origin = request.headers.origin;
     if (origin && allowedOrigins.has(origin)) {
@@ -207,6 +281,9 @@ export function createApp(
     if (active) {
       if (active.requestHash !== requestHash) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Idempotency key is already in use with a different payload');
       const result = await active.promise;
+      if (result.statusCode === 204 || result.body === null || result.body === undefined) {
+        return reply.status(result.statusCode).send();
+      }
       return reply.status(result.statusCode).send(result.body);
     }
     if (idempotencyStore.claimOperationIdempotency) {
@@ -217,13 +294,23 @@ export function createApp(
         claim = await idempotencyStore.claimOperationIdempotency(scope, key, requestHash, IDEMPOTENCY_LEASE_MS);
       }
       if (claim.status === 'conflict') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Idempotency key was reused with a different payload');
-      if (claim.status === 'completed' && claim.record) return reply.status(claim.record.statusCode ?? 200).send(claim.record.response);
+      if (claim.status === 'completed' && claim.record) {
+        const status = claim.record.statusCode ?? 200;
+        if (status === 204 || claim.record.response === null || claim.record.response === undefined) {
+          return reply.status(status).send();
+        }
+        return reply.status(status).send(claim.record.response);
+      }
       if (claim.status !== 'acquired') throw new DomainError('IDEMPOTENCY_IN_PROGRESS', 'An identical request is still being processed; retry shortly');
     } else {
       const persisted = await idempotencyStore.getOperationIdempotency(scope, key);
       if (persisted) {
         if (persisted.requestHash !== requestHash) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Idempotency key was reused with a different payload');
-        return reply.status(persisted.statusCode ?? 200).send(persisted.response);
+        const status = persisted.statusCode ?? 200;
+        if (status === 204 || persisted.response === null || persisted.response === undefined) {
+          return reply.status(status).send();
+        }
+        return reply.status(status).send(persisted.response);
       }
     }
     let resolve!: (result: IdempotentResult) => void;
@@ -244,11 +331,35 @@ export function createApp(
     const pending = requestIdempotency.get(request);
     if (!pending || !idempotencyStore) return payload;
     try {
-      const text = Buffer.isBuffer(payload) ? payload.toString('utf8') : String(payload);
-      const response = JSON.parse(text) as unknown;
+      let response: unknown = null;
+      if (reply.statusCode === 204) {
+        response = null;
+      } else if (payload === null || payload === undefined) {
+        response = null;
+      } else if (Buffer.isBuffer(payload)) {
+        const text = payload.toString('utf8').trim();
+        response = text.length > 0 ? JSON.parse(text) : null;
+      } else if (typeof payload === 'string') {
+        const text = payload.trim();
+        if (text === '' || text === 'undefined' || text === 'null') {
+          response = null;
+        } else {
+          response = JSON.parse(text) as unknown;
+        }
+      } else {
+        response = payload;
+      }
+
       genericInflight.get(pending.inflightKey)?.resolve({ statusCode: reply.statusCode, body: response });
-      if (reply.statusCode >= 200 && reply.statusCode < 300) await idempotencyStore.putOperationIdempotency(pending.scope, pending.key, { requestHash: pending.requestHash, response, statusCode: reply.statusCode });
-      else await idempotencyStore.releaseOperationIdempotency?.(pending.scope, pending.key, pending.requestHash);
+      if (reply.statusCode >= 200 && reply.statusCode < 300) {
+        await idempotencyStore.putOperationIdempotency(pending.scope, pending.key, {
+          requestHash: pending.requestHash,
+          response,
+          statusCode: reply.statusCode,
+        });
+      } else {
+        await idempotencyStore.releaseOperationIdempotency?.(pending.scope, pending.key, pending.requestHash);
+      }
     } catch {
       // Non-JSON responses are intentionally not persisted by the generic write layer.
       genericInflight.get(pending.inflightKey)?.resolve({ statusCode: reply.statusCode, body: payload });
@@ -279,7 +390,13 @@ export function createApp(
   });
 
   app.addHook('onRequest', async (request, reply) => {
-    if (request.method === 'OPTIONS' || request.url === '/health' || request.url.startsWith('/health?')) return;
+    if (
+      request.method === 'OPTIONS' ||
+      request.url === '/health' ||
+      request.url.startsWith('/health?') ||
+      request.url === '/api/v1/system/diagnostics' ||
+      request.url.startsWith('/api/v1/system/diagnostics?')
+    ) return;
     const configuredToken = process.env.WORLD_CODEX_API_TOKEN;
     if (!configuredToken) return;
     const authorization = request.headers.authorization;
@@ -291,6 +408,29 @@ export function createApp(
   });
 
   app.get('/health', async () => ({ status: 'ok', service: 'world-codex-api', time: new Date().toISOString() }));
+
+  app.get('/api/v1/system/diagnostics', async () => {
+    const dataDir = process.env.WORLD_CODEX_DATA_DIR ?? (checkpointDirectory ? path.dirname(checkpointDirectory) : path.resolve(process.cwd(), 'data'));
+    const mem = process.memoryUsage();
+    return {
+      data: {
+        status: 'ok',
+        version: '1.0.0',
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        uptimeSeconds: Math.floor(process.uptime()),
+        memoryUsageMb: {
+          rss: Math.round((mem.rss / 1024 / 1024) * 100) / 100,
+          heapTotal: Math.round((mem.heapTotal / 1024 / 1024) * 100) / 100,
+          heapUsed: Math.round((mem.heapUsed / 1024 / 1024) * 100) / 100,
+        },
+        dataDir,
+        logDir: path.resolve(dataDir, 'logs'),
+        timestamp: new Date().toISOString(),
+      },
+    };
+  });
 
   app.setErrorHandler((error, request, reply) => {
     const isDomain = error instanceof DomainError;
@@ -340,6 +480,14 @@ export function createApp(
 
   app.post<{ Params: ParamsWorld }>('/api/v1/worlds/:worldId/archive', async (request) => ({ data: toWorldDto(await service.archiveWorld(request.params.worldId, revisionHeader(request), true)) }));
   app.post<{ Params: ParamsWorld }>('/api/v1/worlds/:worldId/restore', async (request) => ({ data: toWorldDto(await service.archiveWorld(request.params.worldId, revisionHeader(request), false)) }));
+
+  app.delete<{ Params: ParamsWorld }>('/api/v1/worlds/:worldId', async (request, reply) => {
+    const world = await service.getWorld(request.params.worldId);
+    const expectedRevision = revisionHeader(request);
+    if (world.revision !== expectedRevision) throw new DomainError('REVISION_CONFLICT', 'World revision does not match', { expected: expectedRevision.toString(), actual: world.revision.toString() });
+    await service.removeWorld(request.params.worldId);
+    return reply.status(204).send();
+  });
 
   app.put<{ Params: ParamsWorld }>('/api/v1/worlds/:worldId/time-cursor', async (request) => {
     const input = z.object({ tick: z.string().regex(/^-?\d+$/) }).parse(request.body);
@@ -406,6 +554,75 @@ export function createApp(
       assetFiles.set(asset.id, bytes);
     }
     return reply.type('application/zip').header('Content-Disposition', `attachment; filename="${bundle.world.slug}.obsidian.zip"`).send(Buffer.from(bundleToObsidianZip(bundle, assetFiles)));
+  });
+
+  // --- Checkpoints (Vault) ---
+  app.post<{ Params: ParamsWorld }>('/api/v1/worlds/:worldId/checkpoints', async (request, reply) => {
+    if (!temporal) throw new DomainError('INTERNAL_ERROR', 'Temporal API is unavailable');
+    const input = z.object({
+      label: z.string().trim().min(1).max(100),
+      description: z.string().trim().max(500).default(''),
+    }).parse(request.body);
+    const world = await service.getWorld(request.params.worldId);
+    if (world.archivedAt) throw new DomainError('VALIDATION_ERROR', 'Archived worlds are read-only');
+    const bundle = await buildBundle(request.params.worldId, service, temporal);
+    const checkpoint: CheckpointRecord = {
+      id: randomUUID(),
+      worldId: request.params.worldId,
+      label: input.label,
+      description: input.description,
+      revision: String(world.revision),
+      stats: {
+        entities: bundle.entities.length,
+        facts: bundle.facts.length,
+        relations: bundle.relations.length,
+        events: bundle.events.length,
+        maps: bundle.maps.length,
+        features: bundle.mapFeatures.length,
+      },
+      bundleZip: Buffer.from(bundleToZip(bundle, await getBundleAssetFiles(bundle, assetStore))).toString('base64'),
+      createdAt: new Date().toISOString(),
+    };
+    checkpoints.set(checkpoint.id, checkpoint);
+    await persistCheckpoint(checkpoint);
+    const { bundleJson: _json, bundleZip: _zip, ...dto } = checkpoint;
+    return reply.status(201).send({ data: dto });
+  });
+
+  app.get<{ Params: ParamsWorld }>('/api/v1/worlds/:worldId/checkpoints', async (request) => {
+    await loadCheckpointsForWorld(request.params.worldId);
+    const list = [...checkpoints.values()]
+      .filter((c) => c.worldId === request.params.worldId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map(({ bundleJson: _json, bundleZip: _zip, ...dto }) => dto);
+    return { data: list };
+  });
+
+  app.delete<{ Params: ParamsWorld & { checkpointId: string } }>('/api/v1/worlds/:worldId/checkpoints/:checkpointId', async (request, reply) => {
+    if (!checkpoints.has(request.params.checkpointId)) {
+      await loadCheckpointsForWorld(request.params.worldId);
+    }
+    const cp = checkpoints.get(request.params.checkpointId);
+    if (!cp || cp.worldId !== request.params.worldId) throw new DomainError('NOT_FOUND', 'Checkpoint not found');
+    checkpoints.delete(request.params.checkpointId);
+    await removeCheckpointFile(request.params.worldId, request.params.checkpointId);
+    return reply.status(204).send();
+  });
+
+  app.post<{ Params: ParamsWorld & { checkpointId: string } }>('/api/v1/worlds/:worldId/checkpoints/:checkpointId/restore', async (request, reply) => {
+    if (!temporal || !canon) throw new DomainError('INTERNAL_ERROR', 'Temporal/Canon API is unavailable');
+    if (!checkpoints.has(request.params.checkpointId)) {
+      await loadCheckpointsForWorld(request.params.worldId);
+    }
+    const cp = checkpoints.get(request.params.checkpointId);
+    if (!cp || cp.worldId !== request.params.worldId) throw new DomainError('NOT_FOUND', 'Checkpoint not found');
+    const world = await service.getWorld(request.params.worldId);
+    const parsedBundle = cp.bundleZip
+      ? parseBundleZipOrThrow(Buffer.from(cp.bundleZip, 'base64'))
+      : parseBundleOrThrow(cp.bundleJson ?? '');
+    validateImportBundle(parsedBundle);
+    const restored = await importBundle(parsedBundle, { name: `${world.name} [恢复于 ${cp.label}]` }, service, temporal, canon, assetStore);
+    return reply.status(201).send({ data: restored });
   });
 
   app.post('/api/v1/imports/inspect', async (request) => {
@@ -519,6 +736,11 @@ export function createApp(
     const input = z.object({ name: z.string().trim().min(1).max(300).optional(), subtitle: z.string().max(500).optional(), parentEntityId: z.string().uuid().nullable().optional(), document: z.record(z.string(), z.unknown()).optional(), tags: z.array(z.string().trim().min(1).max(80)).max(100).optional() }).parse(request.body);
     const patch = { ...(input.name === undefined ? {} : { name: input.name }), ...(input.subtitle === undefined ? {} : { subtitle: input.subtitle }), ...(input.parentEntityId === undefined ? {} : { parentEntityId: input.parentEntityId }), ...(input.document === undefined ? {} : { document: input.document, documentText: extractDocumentText(input.document) }), ...(input.tags === undefined ? {} : { tags: input.tags }) };
     return { data: toEntityDto(await service.updateEntityDraft(request.params.worldId, request.params.entityId, patch, revisionHeader(request))) };
+  });
+
+  app.delete<{ Params: ParamsEntity }>('/api/v1/worlds/:worldId/entities/:entityId', async (request, reply) => {
+    await service.deleteEntity(request.params.worldId, request.params.entityId, revisionHeader(request));
+    return reply.status(204).send();
   });
 
   app.get<{ Params: ParamsWorld; Querystring: { q?: string; limit?: string } }>('/api/v1/worlds/:worldId/search', async (request) => {
@@ -812,6 +1034,68 @@ export function createApp(
     return reply.status(204).header('ETag', String(world.revision)).send();
   });
 
+  app.post('/api/v1/ai/proxy/chat', async (request, reply) => {
+    const input = z.object({
+      baseUrl: z.string().url(),
+      apiKey: z.string().optional(),
+      model: z.string().min(1),
+      systemPrompt: z.string().default(''),
+      userPrompt: z.string().min(1),
+      temperature: z.number().min(0).max(2).default(0.3),
+    }).parse(request.body);
+
+    const endpoint = `${input.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+    };
+    if (input.apiKey?.trim()) {
+      headers['authorization'] = `Bearer ${input.apiKey.trim()}`;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60_000);
+    try {
+      const upstreamRes = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: input.model,
+          temperature: input.temperature,
+          messages: [
+            { role: 'system', content: input.systemPrompt },
+            { role: 'user', content: input.userPrompt },
+          ],
+        }),
+      });
+
+      if (!upstreamRes.ok) {
+        let errDetail = `${upstreamRes.status} ${upstreamRes.statusText}`;
+        try {
+          const errJson = await upstreamRes.json();
+          if (errJson?.error?.message) errDetail = errJson.error.message;
+        } catch {
+          // ignore
+        }
+        return reply.status(502).send({ error: { code: 'AI_UPSTREAM_ERROR', message: `Upstream AI error: ${errDetail}` } });
+      }
+
+      const data = await upstreamRes.json() as { choices?: Array<{ message?: { content?: string } }> };
+      const content = data?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string') {
+        return reply.status(502).send({ error: { code: 'AI_UPSTREAM_ERROR', message: 'No valid content returned by AI provider' } });
+      }
+      return reply.send({ data: { content } });
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') {
+        return reply.status(504).send({ error: { code: 'AI_TIMEOUT', message: 'Upstream AI request timed out' } });
+      }
+      return reply.status(502).send({ error: { code: 'AI_PROXY_FAILED', message: err instanceof Error ? err.message : 'AI request failed' } });
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
   app.post<{ Params: ParamsWorld }>('/api/v1/worlds/:worldId/ai/proposals', async (request, reply) => {
     const input = z.object({ request: z.string().trim().min(1).max(20_000), baseWorldRevision: z.string().regex(/^\d+$/), atTick: z.string().regex(/^-?\d+$/).optional(), changes: z.array(z.object({ id: z.string().min(1), command: z.string().min(1), payload: z.record(z.string(), z.unknown()).default({}), dependsOn: z.array(z.string()).default([]), evidenceRefs: z.array(z.string()).default([]), confidence: z.number().min(0).max(1).default(0), userDecision: z.literal('pending').default('pending') })).max(500).default([]) }).parse(request.body);
     const world = await service.getWorld(request.params.worldId);
@@ -941,6 +1225,11 @@ export function createApp(
     const input = z.object({ name: z.string().trim().min(1).max(200), crs: z.string().trim().min(1).max(100).default('CRS.Simple'), width: z.number().positive(), height: z.number().positive(), assetId: z.string().uuid().optional() }).parse(request.body);
     return reply.status(201).send({ data: toMapDto(await service.createMap(request.params.worldId, { name: input.name, crs: input.crs, width: input.width, height: input.height, ...(input.assetId === undefined ? {} : { assetId: input.assetId }) }, revisionHeader(request))) });
   });
+  app.delete<{ Params: ParamsMap }>('/api/v1/worlds/:worldId/maps/:mapId', async (request, reply) => {
+    await service.deleteMap(request.params.worldId, request.params.mapId, revisionHeader(request));
+    const world = await service.getWorld(request.params.worldId);
+    return reply.status(204).header('ETag', String(world.revision)).send();
+  });
   app.get<{ Params: ParamsMap }>('/api/v1/worlds/:worldId/maps/:mapId/layers', async (request) => ({ data: (await service.listMapLayers(request.params.worldId, request.params.mapId)).map(toMapLayerDto) }));
   app.post<{ Params: ParamsMap }>('/api/v1/worlds/:worldId/maps/:mapId/layers', async (request, reply) => {
     const input = z.object({ name: z.string().trim().min(1).max(200), kind: z.enum(['base', 'overlay', 'annotation']).default('overlay'), sortOrder: z.number().int().min(0).max(100_000).default(0), visible: z.boolean().default(true), opacity: z.number().min(0).max(1).default(1), style: z.record(z.string(), z.unknown()).default({}) }).parse(request.body);
@@ -966,7 +1255,12 @@ export function createApp(
     const feature = await service.createMapFeature(request.params.worldId, request.params.mapId, { ...(input.layerId === undefined ? {} : { layerId: input.layerId }), ...(input.entityId === undefined ? {} : { entityId: input.entityId }), kind: input.kind, geometry, properties: validateMapProperties(input.properties), ...(input.validFromTick === undefined ? {} : { validFromTick: parseTick(input.validFromTick) }), ...(input.validToTick === undefined ? {} : { validToTick: parseTick(input.validToTick) }) }, revisionHeader(request));
     return reply.status(201).send({ data: toMapFeatureDto(feature) });
   });
-  app.post<{ Params: ParamsMap }>('/api/v1/worlds/:worldId/maps/:mapId/import.geojson', async (request, reply) => {
+  app.delete<{ Params: ParamsMap & { featureId: string } }>('/api/v1/worlds/:worldId/maps/:mapId/features/:featureId', async (request, reply) => {
+    await service.deleteMapFeature(request.params.worldId, request.params.mapId, request.params.featureId, revisionHeader(request));
+    const world = await service.getWorld(request.params.worldId);
+    return reply.status(204).header('ETag', String(world.revision)).send();
+  });
+  app.post<{ Params: ParamsMap; Querystring: { replace?: string } }>('/api/v1/worlds/:worldId/maps/:mapId/import.geojson', async (request, reply) => {
     const input = z.object({ type: z.literal('FeatureCollection'), features: z.array(z.object({ type: z.literal('Feature'), geometry: z.record(z.string(), z.unknown()), properties: z.record(z.string(), z.unknown()).default({}) })).max(200_000) }).parse(request.body);
     const world = await service.getWorld(request.params.worldId);
     if (world.archivedAt) throw new DomainError('VALIDATION_ERROR', 'Archived worlds are read-only', { worldId: world.id });
@@ -985,7 +1279,10 @@ export function createApp(
       delete properties.layerId;
       return { kind, ...(rawLayerId === undefined ? {} : { layerId: String(rawLayerId) }), ...(rawEntityId === undefined ? {} : { entityId: String(rawEntityId) }), geometry: validateGeometry(kind, source.geometry), properties: validateMapProperties(properties) };
     });
-    const features = (await service.createMapFeatures(request.params.worldId, request.params.mapId, normalized, revisionHeader(request))).map(toMapFeatureDto);
+    const shouldReplace = request.query.replace === 'true';
+    const features = shouldReplace
+      ? (await service.replaceMapFeatures(request.params.worldId, request.params.mapId, normalized, revisionHeader(request))).map(toMapFeatureDto)
+      : (await service.createMapFeatures(request.params.worldId, request.params.mapId, normalized, revisionHeader(request))).map(toMapFeatureDto);
     return reply.status(201).send({ data: { count: features.length, features } });
   });
 
@@ -1269,12 +1566,18 @@ export function createApp(
   return app;
 }
 
+function toIso(date: Date | string | null | undefined): string | null {
+  if (date === null || date === undefined) return null;
+  if (typeof date === 'string') return date;
+  return date.toISOString();
+}
+
 function toWorldDto(world: import('@world-codex/domain').World): WorldDto {
-  return { id: world.id, ownerId: world.ownerId, name: world.name, slug: world.slug, description: world.description, genre: world.genre, canonStrategy: world.canonStrategy, defaultCalendarVersionId: world.defaultCalendarVersionId ?? null, currentTick: world.currentTick.toString(), revision: world.revision.toString(), createdAt: world.createdAt.toISOString(), updatedAt: world.updatedAt.toISOString(), archivedAt: world.archivedAt?.toISOString() ?? null };
+  return { id: world.id, ownerId: world.ownerId, name: world.name, slug: world.slug, description: world.description, genre: world.genre, canonStrategy: world.canonStrategy, defaultCalendarVersionId: world.defaultCalendarVersionId ?? null, currentTick: world.currentTick.toString(), revision: world.revision.toString(), createdAt: toIso(world.createdAt)!, updatedAt: toIso(world.updatedAt)!, archivedAt: toIso(world.archivedAt) };
 }
 
 function toRevisionDto(revision: import('@world-codex/application').RevisionRecord): Record<string, unknown> {
-  return { id: revision.id, worldId: revision.worldId, sequence: revision.sequence.toString(), actorType: revision.actorType, sourceKind: revision.sourceKind, reason: revision.reason, changeSetHash: revision.changeSetHash, recordedAt: revision.recordedAt.toISOString() };
+  return { id: revision.id, worldId: revision.worldId, sequence: revision.sequence.toString(), actorType: revision.actorType, sourceKind: revision.sourceKind, reason: revision.reason, changeSetHash: revision.changeSetHash, recordedAt: toIso(revision.recordedAt)! };
 }
 
 function toChangeDto(change: import('@world-codex/application').ChangeRecord): Record<string, unknown> {
@@ -1282,15 +1585,15 @@ function toChangeDto(change: import('@world-codex/application').ChangeRecord): R
 }
 
 function toEntityTypeDto(type: import('@world-codex/domain').EntityType): EntityTypeDto {
-  return { id: type.id, worldId: type.worldId, typeKey: type.typeKey, label: type.label, schemaVersion: type.schemaVersion, schema: type.schema, createdAt: type.createdAt.toISOString(), updatedAt: type.updatedAt.toISOString() };
+  return { id: type.id, worldId: type.worldId, typeKey: type.typeKey, label: type.label, schemaVersion: type.schemaVersion, schema: type.schema, createdAt: toIso(type.createdAt)!, updatedAt: toIso(type.updatedAt)! };
 }
 
 function toEntityTypeVersionDto(version: import('@world-codex/domain').EntityTypeVersion): Record<string, unknown> {
-  return { id: version.id, worldId: version.worldId, entityTypeId: version.entityTypeId, schemaVersion: version.schemaVersion, schema: version.schema, createdRevision: version.createdRevision.toString(), createdAt: version.createdAt.toISOString() };
+  return { id: version.id, worldId: version.worldId, entityTypeId: version.entityTypeId, schemaVersion: version.schemaVersion, schema: version.schema, createdRevision: version.createdRevision.toString(), createdAt: toIso(version.createdAt)! };
 }
 
 function toEntityDto(entity: import('@world-codex/domain').Entity): EntityDto {
-  return { id: entity.id, worldId: entity.worldId, typeId: entity.typeId, ...(entity.schemaVersion === undefined ? {} : { schemaVersion: entity.schemaVersion }), name: entity.name, subtitle: entity.subtitle, parentEntityId: entity.parentEntityId, document: entity.document, documentText: entity.documentText, tags: entity.tags, canonStatus: entity.canonStatus, revision: entity.revision.toString(), createdAt: entity.createdAt.toISOString(), updatedAt: entity.updatedAt.toISOString() };
+  return { id: entity.id, worldId: entity.worldId, typeId: entity.typeId, ...(entity.schemaVersion === undefined ? {} : { schemaVersion: entity.schemaVersion }), name: entity.name, subtitle: entity.subtitle, parentEntityId: entity.parentEntityId, document: entity.document, documentText: entity.documentText, tags: entity.tags, canonStatus: entity.canonStatus, revision: entity.revision.toString(), createdAt: toIso(entity.createdAt)!, updatedAt: toIso(entity.updatedAt)! };
 }
 
 function toFactDto(fact: import('@world-codex/domain').Fact): FactDto {
@@ -1377,11 +1680,11 @@ function toEventDto(event: WorldEvent): EventDto {
 }
 
 function toMapDto(map: import('@world-codex/domain').WorldMap): Record<string, unknown> & { id: string } {
-  return { ...map, ...(map.assetId === undefined ? {} : { assetId: map.assetId }), createdAt: map.createdAt.toISOString(), updatedAt: map.updatedAt.toISOString() };
+  return { ...map, ...(map.assetId === undefined ? {} : { assetId: map.assetId }), createdAt: toIso(map.createdAt)!, updatedAt: toIso(map.updatedAt)! };
 }
 
 function toMapLayerDto(layer: import('@world-codex/domain').MapLayer): Record<string, unknown> {
-  return { ...layer, createdAt: layer.createdAt.toISOString(), updatedAt: layer.updatedAt.toISOString() };
+  return { ...layer, createdAt: toIso(layer.createdAt)!, updatedAt: toIso(layer.updatedAt)! };
 }
 
 function toMapFeatureDto(feature: import('@world-codex/domain').MapFeature): Record<string, unknown> & { id: string } {
@@ -1403,8 +1706,8 @@ function toMapFeatureDto(feature: import('@world-codex/domain').MapFeature): Rec
     ...(feature.retconnedRevision === undefined ? {} : { retconnedRevision: feature.retconnedRevision.toString() }),
     ...(feature.revisionFrom === undefined ? {} : { revisionFrom: feature.revisionFrom.toString() }),
     ...(feature.revisionTo === undefined ? {} : { revisionTo: feature.revisionTo === null ? null : feature.revisionTo.toString() }),
-    createdAt: feature.createdAt.toISOString(),
-    updatedAt: feature.updatedAt.toISOString(),
+    createdAt: toIso(feature.createdAt)!,
+    updatedAt: toIso(feature.updatedAt)!,
   };
 }
 
@@ -1417,7 +1720,7 @@ function toTimelineBranchDto(branch: import('@world-codex/domain').TimelineBranc
     ...(branch.forkTick === undefined || branch.forkTick === null ? {} : { forkTick: branch.forkTick.toString() }),
     ...(branch.forkRevision === undefined || branch.forkRevision === null ? {} : { forkRevision: branch.forkRevision.toString() }),
     status: branch.status,
-    createdAt: branch.createdAt.toISOString(),
+    createdAt: toIso(branch.createdAt)!,
   };
 }
 
@@ -1444,13 +1747,13 @@ function toClaimDto(claim: import('@world-codex/domain').Claim): ClaimDto {
     ...(claim.retconnedRevision === undefined ? {} : { retconnedRevision: claim.retconnedRevision.toString() }),
     ...(claim.revisionFrom === undefined ? {} : { revisionFrom: claim.revisionFrom.toString() }),
     ...(claim.revisionTo === undefined ? {} : { revisionTo: claim.revisionTo === null ? null : claim.revisionTo.toString() }),
-    createdAt: claim.createdAt.toISOString(),
-    updatedAt: claim.updatedAt.toISOString(),
+    createdAt: toIso(claim.createdAt)!,
+    updatedAt: toIso(claim.updatedAt)!,
   };
 }
 
 function toAssetDto(asset: import('@world-codex/domain').Asset): Record<string, unknown> & { id: string } {
-  return { id: asset.id, worldId: asset.worldId, storageKey: asset.storageKey, mediaType: asset.mediaType, byteSize: asset.byteSize.toString(), sha256: asset.sha256, metadata: asset.metadata, scanStatus: asset.scanStatus, scanMessage: asset.scanMessage, createdAt: asset.createdAt.toISOString() };
+  return { id: asset.id, worldId: asset.worldId, storageKey: asset.storageKey, mediaType: asset.mediaType, byteSize: asset.byteSize.toString(), sha256: asset.sha256, metadata: asset.metadata, scanStatus: asset.scanStatus, scanMessage: asset.scanMessage, createdAt: toIso(asset.createdAt)! };
 }
 
 function toValidationRuleDto(rule: import('@world-codex/domain').ValidationRule): ValidationRuleDto {
@@ -1467,8 +1770,8 @@ function toValidationRuleDto(rule: import('@world-codex/domain').ValidationRule)
     ...(rule.message !== undefined ? { message: rule.message } : {}),
     enabled: rule.enabled,
     ...(rule.createdRevision !== undefined ? { createdRevision: rule.createdRevision.toString() } : {}),
-    createdAt: rule.createdAt.toISOString(),
-    updatedAt: rule.updatedAt.toISOString(),
+    createdAt: toIso(rule.createdAt)!,
+    updatedAt: toIso(rule.updatedAt)!,
   };
 }
 
@@ -1479,8 +1782,8 @@ function toWorkDto(work: import('@world-codex/domain').Work): WorkDto {
     title: work.title,
     type: work.type,
     ...(work.description === undefined ? {} : { description: work.description }),
-    createdAt: work.createdAt.toISOString(),
-    updatedAt: work.updatedAt.toISOString(),
+    createdAt: toIso(work.createdAt)!,
+    updatedAt: toIso(work.updatedAt)!,
   };
 }
 
@@ -1492,8 +1795,8 @@ function toChapterDto(chapter: import('@world-codex/domain').Chapter): ChapterDt
     title: chapter.title,
     orderIndex: chapter.orderIndex,
     ...(chapter.description === undefined ? {} : { description: chapter.description }),
-    createdAt: chapter.createdAt.toISOString(),
-    updatedAt: chapter.updatedAt.toISOString(),
+    createdAt: toIso(chapter.createdAt)!,
+    updatedAt: toIso(chapter.updatedAt)!,
   };
 }
 
@@ -1513,8 +1816,8 @@ function toSceneDto(scene: import('@world-codex/domain').Scene): SceneDto {
     proseText: scene.proseText,
     status: scene.status,
     ...(scene.canonRevision === undefined ? {} : { canonRevision: scene.canonRevision.toString() }),
-    createdAt: scene.createdAt.toISOString(),
-    updatedAt: scene.updatedAt.toISOString(),
+    createdAt: toIso(scene.createdAt)!,
+    updatedAt: toIso(scene.updatedAt)!,
   };
 }
 
@@ -1528,8 +1831,8 @@ function toPlotlineDto(plotline: import('@world-codex/domain').Plotline): Plotli
     currentStage: plotline.currentStage,
     characterEntityIds: [...plotline.characterEntityIds],
     eventIds: [...plotline.eventIds],
-    createdAt: plotline.createdAt.toISOString(),
-    updatedAt: plotline.updatedAt.toISOString(),
+    createdAt: toIso(plotline.createdAt)!,
+    updatedAt: toIso(plotline.updatedAt)!,
   };
 }
 
@@ -1546,8 +1849,8 @@ function toForeshadowingDto(foreshadowing: import('@world-codex/domain').Foresha
     relatedEntityIds: [...foreshadowing.relatedEntityIds],
     ...(foreshadowing.plotlineId === undefined ? {} : { plotlineId: foreshadowing.plotlineId }),
     status: foreshadowing.status,
-    createdAt: foreshadowing.createdAt.toISOString(),
-    updatedAt: foreshadowing.updatedAt.toISOString(),
+    createdAt: toIso(foreshadowing.createdAt)!,
+    updatedAt: toIso(foreshadowing.updatedAt)!,
   };
 }
 
@@ -1579,11 +1882,11 @@ function toCalendarDefinition(input: z.infer<typeof calendarDefinitionInputSchem
 }
 
 function toCalendarDto(calendar: import('@world-codex/application').CalendarRecord): Record<string, unknown> {
-  return { id: calendar.id, worldId: calendar.worldId, name: calendar.name, currentVersion: calendar.currentVersion, createdAt: calendar.createdAt.toISOString(), updatedAt: calendar.updatedAt.toISOString() };
+  return { id: calendar.id, worldId: calendar.worldId, name: calendar.name, currentVersion: calendar.currentVersion, createdAt: toIso(calendar.createdAt)!, updatedAt: toIso(calendar.updatedAt)! };
 }
 
 function toCalendarVersionDto(version: import('@world-codex/application').CalendarVersionRecord): Record<string, unknown> {
-  return { id: version.id, worldId: version.worldId, calendarId: version.calendarId, version: version.version, definition: { ...version.definition, eras: version.definition.eras.map((era) => ({ ...era, startTick: era.startTick.toString(), ...(era.endTick === undefined ? {} : { endTick: era.endTick.toString() }) })) }, createdRevision: version.createdRevision.toString(), createdAt: version.createdAt.toISOString() };
+  return { id: version.id, worldId: version.worldId, calendarId: version.calendarId, version: version.version, definition: { ...version.definition, eras: version.definition.eras.map((era) => ({ ...era, startTick: era.startTick.toString(), ...(era.endTick === undefined ? {} : { endTick: era.endTick.toString() }) })) }, createdRevision: version.createdRevision.toString(), createdAt: toIso(version.createdAt)! };
 }
 
 function validateGeometry(kind: import('@world-codex/domain').MapFeature['kind'], geometry: Record<string, unknown>): Record<string, unknown> {
@@ -1672,6 +1975,16 @@ async function buildBundle(worldId: string, service: WorldApplicationService, te
   const mapFeatures = (await Promise.all(maps.map((map) => service.listMapFeatures(worldId, map.id)))).flat();
   const calendarVersions = (await Promise.all(calendars.map((calendar) => service.listCalendarVersions(worldId, calendar.id)))).flat();
   return createBundle({ world, entityTypes, entityTypeVersions, entities, facts, relationTypes, relations, events, maps, mapLayers, mapFeatures, assets, calendars, calendarVersions, timelineBranches, claims, validationRules, works, chapters, scenes, plotlines, foreshadowings });
+}
+
+async function getBundleAssetFiles(bundle: WorldBundle, assetStore: AssetStore): Promise<Map<string, Uint8Array>> {
+  const files = new Map<string, Uint8Array>();
+  for (const asset of bundle.assets) {
+    const bytes = await assetStore.get(asset.storageKey);
+    if (!bytes) throw new DomainError('INTERNAL_ERROR', 'Asset bytes are missing from storage', { assetId: asset.id });
+    files.set(asset.id, bytes);
+  }
+  return files;
 }
 
 async function validateProposalReferences(worldId: string, changes: ProposalRecord['changes'], service: WorldApplicationService, temporal: TemporalApplicationService): Promise<ValidationIssue[]> {
@@ -2431,6 +2744,10 @@ async function applyImportedStatus(canon: CanonApplicationService, worldId: stri
   if (status === 'archived') { await canon.changeStatus(worldId, kind, id, 'archived', await revision(), reason); return; }
   await canon.changeStatus(worldId, kind, id, 'pending', await revision(), reason);
   if (status === 'pending') return;
-  await canon.changeStatus(worldId, kind, id, 'canon', await revision(), reason);
-  if (status === 'retconned') await canon.changeStatus(worldId, kind, id, 'retconned', await revision(), reason);
+  try {
+    await canon.changeStatus(worldId, kind, id, 'canon', await revision(), reason);
+    if (status === 'retconned') await canon.changeStatus(worldId, kind, id, 'retconned', await revision(), reason);
+  } catch (err) {
+    // If strict canon rules block this item during restore/import, retain it as pending instead of aborting the entire restore
+  }
 }

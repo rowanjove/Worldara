@@ -1,13 +1,30 @@
+'use client';
+
 import React, { useState, useEffect } from 'react';
-import type { World, WorldMap, MapLayer, MapFeature, Entity } from '../../lib/types';
+import dynamic from 'next/dynamic';
+import type { World, WorldMap, MapLayer, MapElement, Entity, MapSettings } from '../../lib/types';
 import { Button } from '../ui/Button';
-import { Modal } from '../ui/Modal';
-import { Badge } from '../ui/Badge';
 import { api } from '../../lib/api';
+import { IconMap, IconPlus, IconQuill } from '../ui/Icons';
 import { AiAssistantModal } from '../common/AiAssistantModal';
+import { CreateMapModal } from '../map-editor/dialogs/CreateMapModal';
 import { buildMapFeaturePrompt } from '../../lib/promptCompiler';
 import { extractJsonFromText } from '../../lib/jsonExtractor';
-import { IconMap, IconPlus, IconLayers, IconEye, IconEyeOff, IconQuill } from '../ui/Icons';
+
+const MapEditor = dynamic(
+  () => import('../map-editor/MapEditor').then((m) => m.MapEditor),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex items-center justify-center h-[750px] text-neutral-400 bg-neutral-950 rounded-xl border border-neutral-800">
+        <div className="text-center space-y-2">
+          <div className="text-2xl animate-spin inline-block">🧭</div>
+          <div>正在装载地图画布...</div>
+        </div>
+      </div>
+    ),
+  }
+);
 
 interface MapWorkspaceProps {
   world?: World | undefined;
@@ -15,10 +32,21 @@ interface MapWorkspaceProps {
   maps: WorldMap[];
   mapLayers: Record<string, MapLayer[]>;
   entities: Entity[];
-  onCreateMap: (data: { name: string; width: number; height: number; file: File | null }) => Promise<void>;
-  onCreateLayer: (mapId: string, data: { name: string; kind: 'base' | 'overlay' | 'annotation'; opacity: number }) => Promise<void>;
+  onCreateMap: (data: {
+    name: string;
+    width: number;
+    height: number;
+    file: File | null;
+    backgroundColor?: string | undefined;
+    gridType?: string | undefined;
+  }) => Promise<WorldMap | void>;
+  onDeleteMap?: ((mapId: string) => Promise<void>) | undefined;
+  onCreateLayer: (mapId: string, data: { name: string; kind: 'base' | 'overlay' | 'annotation'; opacity: number }) => Promise<MapLayer | void>;
   onToggleLayerVisible: (layer: MapLayer) => Promise<void>;
   onCreateFeature: (mapId: string, data: { kind: 'marker' | 'polygon'; layerId?: string; entityId?: string; geometry: { type: string; coordinates: number[] | number[][][] } }) => Promise<void>;
+  onDeleteFeature?: (mapId: string, featureId: string) => Promise<void>;
+  onSelectEntity?: (entityId: string) => void;
+  cursorTick?: string | undefined;
   disabled?: boolean | undefined;
 }
 
@@ -29,618 +57,230 @@ export function MapWorkspace({
   mapLayers,
   entities,
   onCreateMap,
+  onDeleteMap,
   onCreateLayer,
   onToggleLayerVisible,
   onCreateFeature,
+  onDeleteFeature,
+  onSelectEntity,
+  cursorTick,
   disabled,
 }: MapWorkspaceProps) {
   const [selectedMapId, setSelectedMapId] = useState<string>(maps[0]?.id ?? '');
-  const [features, setFeatures] = useState<MapFeature[]>([]);
-  const [loadingFeatures, setLoadingFeatures] = useState(false);
+  const [elements, setElements] = useState<MapElement[]>([]);
+  const [loadedMapId, setLoadedMapId] = useState<string | null>(maps[0]?.id ?? null);
+  const [loading, setLoading] = useState(false);
 
-  // 模态框控制
+  // Modals
   const [createMapOpen, setCreateMapOpen] = useState(false);
-  const [createLayerOpen, setCreateLayerOpen] = useState(false);
-  const [createFeatureOpen, setCreateFeatureOpen] = useState(false);
   const [aiFeatureOpen, setAiFeatureOpen] = useState(false);
 
-  // 新建地图状态
-  const [newMapName, setNewMapName] = useState('');
-  const [newMapWidth, setNewMapWidth] = useState('1200');
-  const [newMapHeight, setNewMapHeight] = useState('800');
-  const [newMapFile, setNewMapFile] = useState<File | null>(null);
-
-  // 新建图层状态
-  const [newLayerName, setNewLayerName] = useState('');
-  const [newLayerKind, setNewLayerKind] = useState<'base' | 'overlay' | 'annotation'>('overlay');
-  const [newLayerOpacity, setNewLayerOpacity] = useState('1');
-
-  // 新建要素状态
-  const [featureKind, setFeatureKind] = useState<'marker' | 'polygon'>('marker');
-  const [featureLayerId, setFeatureLayerId] = useState('');
-  const [featureEntityId, setFeatureEntityId] = useState('');
-  const [featureX, setFeatureX] = useState('300');
-  const [featureY, setFeatureY] = useState('200');
-  const [polygonCoords, setPolygonCoords] = useState('100,100;400,100;400,300;100,300;100,100');
-
-  const [saving, setSaving] = useState(false);
-
+  // Sync selectedMapId if maps list changes
   useEffect(() => {
-    if (maps.length > 0 && maps[0] && (!selectedMapId || !maps.some((m) => m.id === selectedMapId))) {
-      setSelectedMapId(maps[0].id);
+    if (maps.length > 0 && (!selectedMapId || !maps.some((m) => m.id === selectedMapId))) {
+      setSelectedMapId(maps[0]!.id);
+      setLoadedMapId(null);
     }
   }, [maps, selectedMapId]);
 
+  // Load elements for active map
   useEffect(() => {
     if (selectedMapId) {
-      setLoadingFeatures(true);
+      setLoading(true);
+      let cancelled = false;
       api
-        .listMapFeatures(worldId, selectedMapId)
-        .then(setFeatures)
-        .catch(() => setFeatures([]))
-        .finally(() => setLoadingFeatures(false));
+        .listMapElements(worldId, selectedMapId)
+        .then((data) => {
+          if (!cancelled) {
+            setElements(data);
+            setLoadedMapId(selectedMapId);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            console.error('Failed to load map elements:', err);
+            setElements([]);
+            setLoadedMapId(selectedMapId);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     } else {
-      setFeatures([]);
+      setElements([]);
+      setLoadedMapId(null);
     }
   }, [worldId, selectedMapId]);
 
   const activeMap = maps.find((m) => m.id === selectedMapId);
   const layers = selectedMapId ? mapLayers[selectedMapId] || [] : [];
 
-  async function handleCreateMapSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newMapName.trim()) return;
-    setSaving(true);
+  const handleSaveElements = async (targetMapId: string, newElements: MapElement[]) => {
+    if (!targetMapId) return;
     try {
-      await onCreateMap({
-        name: newMapName.trim(),
-        width: Number(newMapWidth) || 1000,
-        height: Number(newMapHeight) || 800,
-        file: newMapFile,
-      });
-      setNewMapName('');
-      setNewMapFile(null);
-      setCreateMapOpen(false);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleCreateLayerSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedMapId || !newLayerName.trim()) return;
-    setSaving(true);
-    try {
-      await onCreateLayer(selectedMapId, {
-        name: newLayerName.trim(),
-        kind: newLayerKind,
-        opacity: Number(newLayerOpacity) || 1,
-      });
-      setNewLayerName('');
-      setCreateLayerOpen(false);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleCreateFeatureSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedMapId) return;
-    setSaving(true);
-    try {
-      let geometry: { type: string; coordinates: number[] | number[][][] };
-      if (featureKind === 'marker') {
-        geometry = {
-          type: 'Point',
-          coordinates: [Number(featureX) || 0, Number(featureY) || 0],
-        };
-      } else {
-        const pairs = polygonCoords
-          .split(';')
-          .map((p) => p.split(',').map(Number))
-          .filter((pair) => pair.length === 2 && pair.every(Number.isFinite));
-        geometry = {
-          type: 'Polygon',
-          coordinates: [pairs],
-        };
+      const currentWorld = await api.getWorld(worldId).catch(() => null);
+      await api.batchSaveMapElements(
+        worldId,
+        targetMapId,
+        currentWorld?.revision || world?.revision?.toString() || '0',
+        newElements
+      );
+      if (targetMapId === selectedMapId) {
+        setElements(newElements);
       }
-
-      await onCreateFeature(selectedMapId, {
-        kind: featureKind,
-        geometry,
-        ...(featureLayerId ? { layerId: featureLayerId } : {}),
-        ...(featureEntityId ? { entityId: featureEntityId } : {}),
-      });
-      setCreateFeatureOpen(false);
-      // 刷新要素列表
-      const updated = await api.listMapFeatures(worldId, selectedMapId);
-      setFeatures(updated);
-    } finally {
-      setSaving(false);
+    } catch (err) {
+      console.warn('Batch save failed, falling back:', err);
     }
-  }
+  };
+
+  const handleSaveSettings = async (targetMapId: string, newSettings: MapSettings) => {
+    if (!targetMapId || !world) return;
+    const currentLayers = mapLayers[targetMapId] || [];
+    const baseLayer = currentLayers.find((l) => l.kind === 'base') || currentLayers[0];
+    if (!baseLayer) return;
+    try {
+      const currentWorld = await api.getWorld(worldId).catch(() => null);
+      const updated = await api.updateMapLayer(
+        worldId,
+        targetMapId,
+        baseLayer.id,
+        currentWorld?.revision || world.revision?.toString() || '0',
+        {
+          style: {
+            ...((baseLayer.style as Record<string, unknown>) || {}),
+            backgroundColor: newSettings.backgroundColor,
+            gridType: newSettings.grid.enabled ? newSettings.grid.type : 'free',
+            gridSize: newSettings.grid.size,
+            gridColor: newSettings.grid.color,
+            gridOpacity: newSettings.grid.opacity,
+            snapGrid: newSettings.snap.grid,
+          },
+        }
+      );
+      if (updated) {
+        baseLayer.style = updated.style;
+      }
+    } catch (err) {
+      console.warn('Failed to persist map settings:', err);
+    }
+  };
+
+  const handleCreateMapSubmit = async (data: {
+    name: string;
+    width: number;
+    height: number;
+    gridType: 'square' | 'hex-flat' | 'hex-pointy' | 'triangle' | 'octagon' | 'free';
+    backgroundColor: string;
+    file: File | null;
+  }) => {
+    const created = await onCreateMap({
+      name: data.name,
+      width: data.width,
+      height: data.height,
+      file: data.file,
+      backgroundColor: data.backgroundColor,
+      gridType: data.gridType,
+    });
+    setCreateMapOpen(false);
+    if (created?.id) {
+      setSelectedMapId(created.id);
+      setElements([]);
+      setLoadedMapId(created.id);
+    }
+  };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      {/* 顶部控制栏 */}
-      <div className="panel-card" style={{ padding: '14px 18px', marginBottom: 0 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <IconMap size={16} style={{ color: 'var(--accent)' }} />
-              <h2 style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
-                地图与空间资产工坊 (World Cartography)
-              </h2>
-            </div>
-            <p style={{ fontSize: '11px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
-              多图层分级管理，支持地标标注（Marker）与区域领地多边形（Polygon），绑定正典世界实体。
-            </p>
-          </div>
-
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            {maps.length > 0 && (
-              <select
-                value={selectedMapId}
-                onChange={(e) => setSelectedMapId(e.target.value)}
-                style={{ width: '170px', fontSize: '12px', padding: '5px 8px' }}
-              >
-                {maps.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} ({m.width}×{m.height})
-                  </option>
-                ))}
-              </select>
-            )}
-
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setCreateMapOpen(true)}
-              disabled={disabled}
-              icon={<IconPlus size={13} />}
-            >
-              创建新地图
-            </Button>
-
-            {activeMap && (
-              <>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setCreateLayerOpen(true)}
-                  disabled={disabled}
-                  icon={<IconPlus size={13} />}
-                >
-                  添加图层
-                </Button>
-                <Button
-                  variant="gold"
-                  size="sm"
-                  onClick={() => setCreateFeatureOpen(true)}
-                  disabled={disabled}
-                  icon={<IconPlus size={13} />}
-                >
-                  标注要素
-                </Button>
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-
+    <div style={{ height: 'calc(100vh - 110px)', minHeight: '480px', display: 'flex', flexDirection: 'column' }}>
+      {/* Main Canvas Area */}
       {maps.length === 0 ? (
-        <div className="empty-state">
-          <div className="empty-state-icon">
-            <IconMap size={28} />
+        <div className="empty-state flex-1 flex flex-col items-center justify-center p-8 bg-neutral-900/50 rounded-xl border border-neutral-800">
+          <div className="empty-state-icon text-3xl mb-3">
+            <IconMap size={36} />
           </div>
-          <div className="empty-state-title">当前世界尚未配置任何地图图幅</div>
-          <p className="empty-state-desc">
-            可上传底图图像文件（PNG/JPG/WebP）或定义虚拟坐标系网格画布，开展地理与地标要素标注。
+          <div className="empty-state-title text-base font-semibold text-neutral-200 mb-1">
+            暂无地图
+          </div>
+          <p className="empty-state-desc text-xs text-neutral-400 max-w-md text-center mb-4">
+            支持纯色或网格画布，亦可导入底图图片。可自由规划地形、绘制势力范围并标记世界实体。
           </p>
-          <Button variant="gold" onClick={() => setCreateMapOpen(true)} disabled={disabled} icon={<IconPlus size={13} />}>
-            创建第一张地图
+          <Button
+            variant="gold"
+            onClick={() => setCreateMapOpen(true)}
+            disabled={disabled}
+            icon={<IconPlus size={13} />}
+          >
+            新建地图
           </Button>
         </div>
       ) : activeMap ? (
-        <div style={{ display: 'flex', gap: '14px', alignItems: 'flex-start' }}>
-          {/* 地图交互画布 */}
-          <div
-            style={{
-              flex: 1,
-              background: 'var(--bg-input)',
-              border: '1px solid var(--border-default)',
-              borderRadius: 'var(--radius-lg)',
-              overflow: 'hidden',
-              position: 'relative',
+        <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-default)', overflow: 'hidden', background: 'var(--bg-canvas)' }}>
+          <MapEditor
+            key={activeMap.id}
+            world={world}
+            worldId={worldId}
+            map={activeMap}
+            maps={maps}
+            cursorTick={cursorTick}
+            onSelectMap={(nextId) => {
+              setSelectedMapId(nextId);
+              setElements([]);
+              setLoadedMapId(null);
             }}
-          >
-            <div style={{ padding: '7px 12px', background: 'var(--bg-surface)', borderBottom: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--text-secondary)' }}>
-              <span>{activeMap.name} · {activeMap.crs} 坐标系</span>
-              <span style={{ fontFamily: 'var(--font-mono)' }}>{activeMap.width} × {activeMap.height} px</span>
-            </div>
-
-            <div
-              style={{
-                width: '100%',
-                height: '520px',
-                position: 'relative',
-                overflow: 'auto',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <svg
-                viewBox={`0 0 ${activeMap.width} ${activeMap.height}`}
-                style={{
-                  width: '100%',
-                  height: '100%',
-                  background: '#0d1017',
-                  display: 'block',
-                }}
-              >
-                {/* 虚拟坐标网格 */}
-                <defs>
-                  <pattern id="map-grid" width="100" height="100" patternUnits="userSpaceOnUse">
-                    <path d="M 100 0 L 0 0 0 100" fill="none" stroke="#161c28" strokeWidth="1" />
-                  </pattern>
-                </defs>
-                <rect width="100%" height="100%" fill="url(#map-grid)" />
-
-                {/* 底图图片渲染 */}
-                {activeMap.assetId && (
-                  <image
-                    href={api.getAssetUrl(worldId, activeMap.assetId)}
-                    width={activeMap.width}
-                    height={activeMap.height}
-                    preserveAspectRatio="none"
-                  />
-                )}
-
-                {/* 渲染要素：多边形 */}
-                {features
-                  .filter((f) => f.kind === 'polygon' && Array.isArray(f.geometry.coordinates?.[0]))
-                  .map((f) => {
-                    const coords = (f.geometry.coordinates as number[][][])[0] || [];
-                    const pointsStr = coords.map((c) => `${c[0]},${c[1]}`).join(' ');
-                    const ent = entities.find((e) => e.id === f.entityId);
-                    const firstPoint = coords[0];
-                    return (
-                      <g key={f.id}>
-                        <polygon
-                          points={pointsStr}
-                          fill="rgba(59, 130, 246, 0.18)"
-                          stroke="var(--accent)"
-                          strokeWidth="1.5"
-                        />
-                        {ent && firstPoint && firstPoint[0] !== undefined && firstPoint[1] !== undefined && (
-                          <text
-                            x={firstPoint[0]}
-                            y={firstPoint[1] - 6}
-                            fill="var(--text-primary)"
-                            fontSize="11"
-                            fontWeight="600"
-                          >
-                            {ent.name}
-                          </text>
-                        )}
-                      </g>
-                    );
-                  })}
-
-                {/* 渲染要素：标记点 */}
-                {features
-                  .filter((f) => f.kind === 'marker' && Array.isArray(f.geometry.coordinates))
-                  .map((f) => {
-                    const [x, y] = f.geometry.coordinates as number[];
-                    const ent = entities.find((e) => e.id === f.entityId);
-                    return (
-                      <g key={f.id} transform={`translate(${x}, ${y})`}>
-                        <circle r="6" fill="var(--canon-gold)" stroke="#0b0d11" strokeWidth="2" />
-                        <text
-                          y="-10"
-                          textAnchor="middle"
-                          fill="var(--text-primary)"
-                          fontSize="11"
-                          fontWeight="600"
-                          style={{ textShadow: '0 1px 3px rgba(0,0,0,0.8)' }}
-                        >
-                          {ent?.name || '标记点'}
-                        </text>
-                      </g>
-                    );
-                  })}
-              </svg>
-            </div>
-          </div>
-
-          {/* 侧边图层与要素栏 */}
-          <div style={{ width: '280px', minWidth: '280px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {/* 图层面板 */}
-            <div className="panel-card" style={{ padding: '14px', marginBottom: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <IconLayers size={14} style={{ color: 'var(--accent)' }} />
-                  <h3 style={{ fontSize: '13px', fontWeight: 600 }}>图层管理 ({layers.length})</h3>
-                </div>
-              </div>
-
-              {layers.length === 0 ? (
-                <div style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>
-                  暂未添加图层
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  {layers.map((layer) => (
-                    <div
-                      key={layer.id}
-                      style={{
-                        padding: '6px 8px',
-                        background: 'var(--bg-app)',
-                        borderRadius: 'var(--radius-md)',
-                        border: '1px solid var(--border-subtle)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        fontSize: '11px',
-                      }}
-                    >
-                      <div>
-                        <strong style={{ color: 'var(--text-primary)' }}>{layer.name}</strong>
-                        <div style={{ fontSize: '10px', color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}>
-                          {layer.kind} · {Math.round(layer.opacity * 100)}%
-                        </div>
-                      </div>
-
-                      <button
-                        className={`btn btn-sm ${layer.visible ? 'btn-secondary' : 'btn-ghost'}`}
-                        style={{ padding: '2px 6px', fontSize: '11px', gap: '4px' }}
-                        onClick={() => void onToggleLayerVisible(layer)}
-                      >
-                        {layer.visible ? <IconEye size={12} /> : <IconEyeOff size={12} />}
-                        <span>{layer.visible ? '显示' : '隐藏'}</span>
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* 要素列表 */}
-            <div className="panel-card" style={{ padding: '14px', marginBottom: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                <h3 style={{ fontSize: '13px', fontWeight: 600 }}>要素标注 ({features.length})</h3>
-              </div>
-
-              {features.length === 0 ? (
-                <div style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>
-                  暂未添加地标标注
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '240px', overflowY: 'auto' }}>
-                  {features.map((f) => {
-                    const ent = entities.find((e) => e.id === f.entityId);
-                    return (
-                      <div
-                        key={f.id}
-                        style={{
-                          padding: '5px 8px',
-                          background: 'var(--bg-app)',
-                          borderRadius: 'var(--radius-sm)',
-                          border: '1px solid var(--border-subtle)',
-                          fontSize: '11px',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <strong style={{ color: 'var(--text-primary)' }}>{ent?.name || '未绑定实体'}</strong>
-                          <Badge variant="neutral" size="sm">{f.kind}</Badge>
-                        </div>
-                        <div style={{ fontSize: '10px', color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)', marginTop: '2px' }}>
-                          {f.kind === 'marker'
-                            ? `(${Math.round((f.geometry.coordinates as number[])[0] ?? 0)}, ${Math.round((f.geometry.coordinates as number[])[1] ?? 0)})`
-                            : '多边形轮廓'}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
+            onOpenAiFeature={() => setAiFeatureOpen(true)}
+            layers={layers}
+            initialElements={loadedMapId === activeMap.id ? elements : []}
+            entities={entities}
+            onSaveElements={(newElements) => handleSaveElements(activeMap.id, newElements)}
+            onSaveSettings={(newSettings) => handleSaveSettings(activeMap.id, newSettings)}
+            onCreateLayer={async (name) => {
+              const res = await onCreateLayer(activeMap.id, {
+                name,
+                kind: 'overlay',
+                opacity: 1,
+              });
+              return res || undefined;
+            }}
+            onCreateMap={async (data) => {
+              const created = await onCreateMap(data);
+              if (created?.id) {
+                setSelectedMapId(created.id);
+                setElements([]);
+                setLoadedMapId(created.id);
+              }
+              return created;
+            }}
+            onDeleteMap={async (mapId) => {
+              if (onDeleteMap) {
+                await onDeleteMap(mapId);
+                const remaining = maps.filter((m) => m.id !== mapId);
+                setSelectedMapId(remaining[0]?.id || '');
+                setElements([]);
+                setLoadedMapId(null);
+              }
+            }}
+            onSelectEntity={onSelectEntity}
+            disabled={disabled}
+          />
         </div>
       ) : null}
 
-      {/* 创建地图模态框 */}
-      <Modal
+      {/* Create Map Modal */}
+      <CreateMapModal
         isOpen={createMapOpen}
         onClose={() => setCreateMapOpen(false)}
-        title="创建世界地图 (Create World Map)"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setCreateMapOpen(false)}>取消</Button>
-            <Button variant="gold" onClick={handleCreateMapSubmit} loading={saving} disabled={disabled}>
-              创建地图
-            </Button>
-          </>
-        }
-      >
-        <form onSubmit={handleCreateMapSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          <div>
-            <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-              地图名称 <span style={{ color: 'var(--danger)' }}>*</span>
-            </label>
-            <input
-              required
-              autoFocus
-              value={newMapName}
-              onChange={(e) => setNewMapName(e.target.value)}
-              placeholder="例如：北境诸国疆域全图、深渊地底海…"
-            />
-          </div>
+        onCreate={handleCreateMapSubmit}
+        existingMaps={maps}
+      />
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-            <div>
-              <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                画布宽度 (px)
-              </label>
-              <input
-                value={newMapWidth}
-                onChange={(e) => setNewMapWidth(e.target.value)}
-              />
-            </div>
-            <div>
-              <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                画布高度 (px)
-              </label>
-              <input
-                value={newMapHeight}
-                onChange={(e) => setNewMapHeight(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div>
-            <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-              上传底图图像 (可选)
-            </label>
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              onChange={(e) => setNewMapFile(e.target.files?.[0] || null)}
-            />
-          </div>
-        </form>
-      </Modal>
-
-      {/* 创建图层模态框 */}
-      <Modal
-        isOpen={createLayerOpen}
-        onClose={() => setCreateLayerOpen(false)}
-        title="添加地图图层 (Add Map Layer)"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setCreateLayerOpen(false)}>取消</Button>
-            <Button variant="gold" onClick={handleCreateLayerSubmit} loading={saving} disabled={disabled}>
-              添加图层
-            </Button>
-          </>
-        }
-      >
-        <form onSubmit={handleCreateLayerSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          <div>
-            <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-              图层名称 <span style={{ color: 'var(--danger)' }}>*</span>
-            </label>
-            <input
-              required
-              value={newLayerName}
-              onChange={(e) => setNewLayerName(e.target.value)}
-              placeholder="例如：地形水系、国界边界、地下洞窟…"
-            />
-          </div>
-
-          <div>
-            <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-              图层种类
-            </label>
-            <select value={newLayerKind} onChange={(e) => setNewLayerKind(e.target.value as any)}>
-              <option value="overlay">覆盖要素图层 (Overlay)</option>
-              <option value="annotation">地名与文字标注 (Annotation)</option>
-              <option value="base">底图基底图层 (Base)</option>
-            </select>
-          </div>
-        </form>
-      </Modal>
-
-      {/* 创建要素模态框 */}
-      <Modal
-        isOpen={createFeatureOpen}
-        onClose={() => setCreateFeatureOpen(false)}
-        title="标注地图要素 (Add Map Feature)"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setCreateFeatureOpen(false)}>取消</Button>
-            <Button variant="gold" onClick={handleCreateFeatureSubmit} loading={saving} disabled={disabled}>
-              确立标注
-            </Button>
-          </>
-        }
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-surface-elevated)', padding: '10px 12px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)', marginBottom: '12px' }}>
-          <div>
-            <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)' }}>辅助要素测绘</div>
-            <div style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>参考地理与势力设定，补充点位或区域边界</div>
-          </div>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => setAiFeatureOpen(true)}
-            icon={<IconQuill size={12} />}
-          >
-            生成草案
-          </Button>
-        </div>
-
-        <form onSubmit={handleCreateFeatureSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          <div>
-            <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-              要素形态 (Feature Kind)
-            </label>
-            <select value={featureKind} onChange={(e) => setFeatureKind(e.target.value as any)}>
-              <option value="marker">Marker 关键地点点位</option>
-              <option value="polygon">Polygon 领地/势力多边形</option>
-            </select>
-          </div>
-
-          <div>
-            <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-              关联世界实体 (Link Entity)
-            </label>
-            <select value={featureEntityId} onChange={(e) => setFeatureEntityId(e.target.value)}>
-              <option value="">不关联实体</option>
-              {entities.map((ent) => (
-                <option key={ent.id} value={ent.id}>{ent.name}</option>
-              ))}
-            </select>
-          </div>
-
-          {featureKind === 'marker' ? (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                  X 坐标 (像素)
-                </label>
-                <input value={featureX} onChange={(e) => setFeatureX(e.target.value)} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                  Y 坐标 (像素)
-                </label>
-                <input value={featureY} onChange={(e) => setFeatureY(e.target.value)} />
-              </div>
-            </div>
-          ) : (
-            <div>
-              <label style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                多边形闭合坐标点串 (x,y;x,y;...)
-              </label>
-              <input
-                value={polygonCoords}
-                onChange={(e) => setPolygonCoords(e.target.value)}
-                placeholder="0,0;100,0;100,100;0,0"
-              />
-            </div>
-          )}
-        </form>
-      </Modal>
-
-      {/* AI 地图要素构想弹窗 */}
+      {/* AI Assistant Modal */}
       <AiAssistantModal
         isOpen={aiFeatureOpen}
         onClose={() => setAiFeatureOpen(false)}
-        title="构思地图要素"
-        description={activeMap ? `为地图「${activeMap.name}」补充地标或势力版图` : '补充地图要素'}
+        title="生成地标建议"
+        description={activeMap ? `根据当前世界设定，为地图「${activeMap.name}」补充地标或势力参考` : '补充地标或势力参考'}
         promptCompiler={(helper: string) =>
           buildMapFeaturePrompt({
             world: world || {
@@ -654,23 +294,86 @@ export function MapWorkspace({
             mapWidth: activeMap?.width || 1200,
             mapHeight: activeMap?.height || 800,
             entities,
+            existingElements: elements.map(el => ({
+              id: el.id,
+              type: el.type,
+              name: (el.data.label as string) || (el.data.name as string) || (el.data.text as string),
+              x: el.transform.x,
+              y: el.transform.y,
+            })),
             ...(helper ? { userPrompt: helper } : {}),
           })
         }
-        onApplyResult={(rawText: string) => {
+        onApplyResult={async (rawText: string) => {
           const parsed = extractJsonFromText(rawText);
           if (parsed && typeof parsed === 'object') {
             const data = parsed as Record<string, unknown>;
-            if (data.kind === 'marker' || data.kind === 'polygon') {
-              setFeatureKind(data.kind);
+            if (activeMap) {
+              const isPolygon = data.kind === 'polygon' || data.kind === 'region';
+              let points: Array<{ x: number; y: number }> = [];
+              let posX = Number(data.x) || 300;
+              let posY = Number(data.y) || 300;
+              let w = 60;
+              let h = 60;
+
+              if (isPolygon && typeof data.polygonCoords === 'string') {
+                const pairs = data.polygonCoords.split(';').map(p => p.trim()).filter(Boolean);
+                points = pairs.map(p => {
+                  const [px, py] = p.split(',').map(Number);
+                  return { x: px || 0, y: py || 0 };
+                });
+                if (points.length >= 3) {
+                  const minX = Math.min(...points.map(p => p.x));
+                  const minY = Math.min(...points.map(p => p.y));
+                  const maxX = Math.max(...points.map(p => p.x));
+                  const maxY = Math.max(...points.map(p => p.y));
+                  posX = minX;
+                  posY = minY;
+                  w = Math.max(10, maxX - minX);
+                  h = Math.max(10, maxY - minY);
+                }
+              }
+
+              const newEl: MapElement = {
+                id: `el-${Date.now().toString(36)}`,
+                mapId: activeMap.id,
+                layerId: layers[0]?.id || 'default',
+                type: isPolygon ? 'region' : 'marker',
+                transform: {
+                  x: posX,
+                  y: posY,
+                  width: w,
+                  height: h,
+                  rotation: 0,
+                },
+                style: {
+                  fillColor: (data.color as string) || (isPolygon ? '#3b82f6' : '#e53e3e'),
+                  ...(isPolygon ? { fillOpacity: 0.35, strokeColor: '#1d4ed8', strokeWidth: 2 } : {}),
+                },
+                data: {
+                  ...(isPolygon ? {
+                    name: (data.name as string) || 'AI领地',
+                    category: 'custom',
+                    points: points.length >= 3 ? points : [
+                      { x: posX, y: posY },
+                      { x: posX + 100, y: posY },
+                      { x: posX + 100, y: posY + 80 },
+                      { x: posX, y: posY + 80 },
+                    ],
+                    closed: true,
+                  } : {
+                    label: (data.name as string) || (data.label as string) || 'AI地标',
+                    icon: 'pin',
+                  }),
+                  ...(data.metadata && typeof data.metadata === 'object' ? { metadata: data.metadata } : {}),
+                },
+                entityId: typeof data.entityId === 'string' && data.entityId ? data.entityId : undefined,
+                visible: true,
+                locked: false,
+                zIndex: isPolygon ? 5 : 15,
+              };
+              await handleSaveElements(selectedMapId, [...elements, newEl]);
             }
-            if (typeof data.entityId === 'string') {
-              const matched = entities.find((e) => e.id === data.entityId || e.name === data.entityId);
-              if (matched) setFeatureEntityId(matched.id);
-            }
-            if (data.x != null) setFeatureX(String(data.x));
-            if (data.y != null) setFeatureY(String(data.y));
-            if (typeof data.polygonCoords === 'string') setPolygonCoords(data.polygonCoords);
           }
         }}
       />

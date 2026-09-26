@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import type { World, WorldEvent, Entity, CanonStatus, WorldSnapshot } from '../../lib/types';
+import React, { useState, useEffect } from 'react';
+import type { World, WorldEvent, Entity, CanonStatus, WorldSnapshot, TimelineBranch, TimelineBranchStatus } from '../../lib/types';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { Modal } from '../ui/Modal';
@@ -7,7 +7,9 @@ import { api } from '../../lib/api';
 import { AiAssistantModal } from '../common/AiAssistantModal';
 import { buildEventPrompt } from '../../lib/promptCompiler';
 import { extractJsonFromText } from '../../lib/jsonExtractor';
-import { IconClock, IconPlus, IconQuill, IconBook, IconNetwork } from '../ui/Icons';
+import { IconClock, IconPlus, IconQuill, IconBook, IconNetwork, IconCalendar } from '../ui/Icons';
+import { TimelineBranchManager } from './TimelineBranchManager';
+import { CalendarManager } from './CalendarManager';
 
 interface TimelineWorkspaceProps {
   world?: World | undefined;
@@ -19,6 +21,11 @@ interface TimelineWorkspaceProps {
   onCreateEvent: (data: { name: string; eventType: string; startTick: string; endTick?: string; description: string; participantIds: string[] }) => Promise<void>;
   onChangeCanonStatus: (eventId: string, status: CanonStatus) => Promise<void>;
   disabled?: boolean | undefined;
+  branches?: TimelineBranch[] | undefined;
+  activeBranchId?: string | undefined;
+  onSelectBranch?: ((branchId: string) => void) | undefined;
+  onCreateBranch?: ((data: { name: string; status?: TimelineBranchStatus; parentBranchId?: string; forkTick?: string }) => Promise<void>) | undefined;
+  onRefreshWorld?: (() => Promise<void>) | undefined;
 }
 
 export function TimelineWorkspace({
@@ -31,6 +38,11 @@ export function TimelineWorkspace({
   onCreateEvent,
   onChangeCanonStatus,
   disabled,
+  branches,
+  activeBranchId,
+  onSelectBranch,
+  onCreateBranch,
+  onRefreshWorld,
 }: TimelineWorkspaceProps) {
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [aiModalOpen, setAiModalOpen] = useState(false);
@@ -47,7 +59,40 @@ export function TimelineWorkspace({
   const [snapshot, setSnapshot] = useState<WorldSnapshot | null>(null);
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
   const [snapshotError, setSnapshotError] = useState('');
-  const [viewTab, setViewTab] = useState<'chronicle' | 'snapshot'>('chronicle');
+
+  // 视图子选项卡
+  const [viewTab, setViewTab] = useState<'chronicle' | 'branches' | 'calendars' | 'snapshot'>('chronicle');
+  const [dateDisplayCache, setDateDisplayCache] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!world?.defaultCalendarVersionId || events.length === 0) return;
+    let isMounted = true;
+    const uniqueTicks = Array.from(new Set(events.map((e) => e.startTick))).slice(0, 60);
+    Promise.all(
+      uniqueTicks.map(async (tick) => {
+        try {
+          const res = await api.convertCalendar(worldId, {
+            calendarVersionId: world.defaultCalendarVersionId || undefined,
+            tick,
+          });
+          return { tick, display: res.display };
+        } catch {
+          return { tick, display: undefined };
+        }
+      })
+    ).then((results) => {
+      if (!isMounted) return;
+      const cache: Record<string, string> = {};
+      results.forEach((r) => {
+        if (r.display) cache[r.tick] = r.display;
+      });
+      setDateDisplayCache(cache);
+    });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [world?.defaultCalendarVersionId, worldId, events]);
 
   // 按起止时间升序排列事件
   const sortedEvents = [...events].sort((a, b) => {
@@ -104,41 +149,74 @@ export function TimelineWorkspace({
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <IconClock size={16} style={{ color: 'var(--canon-gold)' }} />
               <h2 style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
-                编年史时间线与状态投影 (Chronicle & Snapshot)
+                编年史与世界时间线
               </h2>
             </div>
             <p style={{ fontSize: '11px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
-              双时间架构：世界时间 World Tick 记录历法事件，状态投影可在任意时刻还原存续实体与有效关系拓扑。
+              {viewTab === 'chronicle'
+                ? '记录世界历史关键事件，支持按时间刻与历法日期展示。'
+                : viewTab === 'branches'
+                ? '管理平行时间线与推演分支，追踪历史分叉节点。'
+                : viewTab === 'calendars'
+                ? '配置历法定义、月份、星期与纪元年号，支持时间刻双向换算。'
+                : '按指定时间刻还原当时的世界实体与关系快照。'}
             </p>
           </div>
 
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <div style={{ display: 'flex', background: 'var(--bg-app)', borderRadius: 'var(--radius-md)', padding: '2px', border: '1px solid var(--border-subtle)' }}>
-              <button
-                className={`btn btn-sm ${viewTab === 'chronicle' ? 'btn-secondary' : 'btn-ghost'}`}
-                onClick={() => setViewTab('chronicle')}
+          {/* 右侧操作按钮 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {viewTab === 'chronicle' && (
+              <Button
+                variant="gold"
+                size="sm"
+                onClick={() => setCreateModalOpen(true)}
+                disabled={disabled}
+                icon={<IconPlus size={13} />}
               >
-                事件时间流
-              </button>
-              <button
-                className={`btn btn-sm ${viewTab === 'snapshot' ? 'btn-secondary' : 'btn-ghost'}`}
-                onClick={() => {
-                  setViewTab('snapshot');
-                  if (!snapshot) void loadSnapshot();
-                }}
-              >
-                时空快照投影
-              </button>
-            </div>
+                记录历史事件
+              </Button>
+            )}
+          </div>
+        </div>
 
-            <Button
-              variant="gold"
-              onClick={() => setCreateModalOpen(true)}
-              disabled={disabled}
-              icon={<IconPlus size={13} />}
+        {/* 稳定锚定在左下方的分段标签栏，杜绝切换时由于右侧按钮增减产生的位移跳动 */}
+        <div style={{ marginTop: '12px', display: 'flex', alignItems: 'center', borderTop: '1px solid var(--border-subtle)', paddingTop: '12px' }}>
+          <div style={{ display: 'inline-flex', background: 'var(--bg-app)', borderRadius: 'var(--radius-md)', padding: '2px', border: '1px solid var(--border-subtle)', gap: '2px' }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${viewTab === 'chronicle' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => setViewTab('chronicle')}
+              style={{ fontSize: '12px', padding: '4px 12px', minWidth: '86px', textAlign: 'center' }}
             >
-              记录历史事件
-            </Button>
+              大事件编年
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${viewTab === 'branches' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => setViewTab('branches')}
+              style={{ fontSize: '12px', padding: '4px 12px', minWidth: '86px', textAlign: 'center' }}
+            >
+              分支与平行线
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${viewTab === 'calendars' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => setViewTab('calendars')}
+              style={{ fontSize: '12px', padding: '4px 12px', minWidth: '86px', textAlign: 'center' }}
+            >
+              世界历法
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${viewTab === 'snapshot' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => {
+                setViewTab('snapshot');
+                if (!snapshot) void loadSnapshot();
+              }}
+              style={{ fontSize: '12px', padding: '4px 12px', minWidth: '86px', textAlign: 'center' }}
+            >
+              历史状态快照
+            </button>
           </div>
         </div>
       </div>
@@ -197,6 +275,12 @@ export function TimelineWorkspace({
                             Tick {ev.startTick}
                             {ev.endTick ? ` → ${ev.endTick}` : ''}
                           </span>
+                          {dateDisplayCache[ev.startTick] && (
+                            <span style={{ fontSize: '11px', color: 'var(--text-secondary)', background: 'var(--bg-app)', padding: '1px 6px', borderRadius: '4px', border: '1px solid var(--border-subtle)', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                              <IconCalendar size={11} />
+                              <span>{dateDisplayCache[ev.startTick]}</span>
+                            </span>
+                          )}
                           <Badge variant="neutral" size="sm">{ev.eventType}</Badge>
                           <Badge variant={ev.canonStatus} size="sm">{ev.canonStatus}</Badge>
                         </div>
@@ -255,6 +339,25 @@ export function TimelineWorkspace({
             </div>
           </div>
         )
+      ) : viewTab === 'branches' ? (
+        world ? (
+          <TimelineBranchManager
+            world={world}
+            branches={branches ?? []}
+            activeBranchId={activeBranchId}
+            onSelectBranch={onSelectBranch}
+            onCreateBranch={onCreateBranch ?? (async () => {})}
+            disabled={disabled}
+          />
+        ) : null
+      ) : viewTab === 'calendars' ? (
+        world ? (
+          <CalendarManager
+            world={world}
+            onRefreshWorld={onRefreshWorld}
+            disabled={disabled}
+          />
+        ) : null
       ) : (
         /* 快照投影模式 */
         <div className="panel-card">

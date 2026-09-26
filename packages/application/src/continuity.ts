@@ -1,12 +1,39 @@
-import type { Claim, ContinuityIssue, Entity, Fact, Relation, Scene, SceneReviewResult, World } from '@world-codex/domain';
+import type { Claim, ContinuityIssue, Entity, Fact, Relation, RelationType, Scene, SceneReviewResult, World } from '@world-codex/domain';
+
+const GENERIC_PREDICATE_STOPWORDS = new Set([
+  'status', 'state', 'type', 'name', 'title', 'level', 'true', 'false',
+  'none', 'unknown', 'null', 'common', 'time', 'scene', 'world', 'value',
+  'desc', 'description', 'note', 'tags', 'group', 'kind', 'flag',
+]);
+
+function parseNumericTick(val: unknown): bigint | undefined {
+  if (typeof val === 'bigint') return val;
+  if (typeof val === 'number' && Number.isFinite(val)) return BigInt(Math.floor(val));
+  if (typeof val === 'string' && /^-?\d+$/.test(val.trim())) return BigInt(val.trim());
+  return undefined;
+}
+
+function matchesTargetPhrase(text: string, phrase: string): boolean {
+  const trimmed = phrase.trim().toLowerCase();
+  const isChinese = /[\u4e00-\u9fff]/.test(trimmed);
+  if (isChinese ? trimmed.length < 2 : trimmed.length <= 3) return false;
+  if (GENERIC_PREDICATE_STOPWORDS.has(trimmed)) return false;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (isChinese) {
+    return text.includes(trimmed);
+  }
+  const regex = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:[^\\p{L}\\p{N}]|$)`, 'u');
+  return regex.test(text);
+}
 
 export function reviewSceneContinuity(
   world: World,
   scene: Scene,
   entities: Entity[],
   facts: Fact[],
-  _relations: Relation[],
+  relations: Relation[] = [],
   claims: Claim[],
+  relationTypes?: RelationType[],
 ): SceneReviewResult {
   const issues: ContinuityIssue[] = [];
   const entityMap = new Map(entities.map((e) => [e.id, e]));
@@ -89,12 +116,8 @@ export function reviewSceneContinuity(
     // Check Birth
     for (const fact of charFacts) {
       if (birthPredicates.has(fact.predicateKey.toLowerCase())) {
-        let birthTick: bigint | undefined = fact.validFromTick;
-        if (birthTick === undefined) {
-          if (typeof fact.value === 'bigint') birthTick = fact.value;
-          else if (typeof fact.value === 'number') birthTick = BigInt(fact.value);
-          else if (typeof fact.value === 'string' && /^-?\d+$/.test(fact.value)) birthTick = BigInt(fact.value);
-        }
+        let birthTick = parseNumericTick(fact.value);
+        if (birthTick === undefined) birthTick = fact.validFromTick;
         if (birthTick !== undefined && birthTick > effectiveTick) {
           issues.push({
             code: 'UNBORN_CHARACTER',
@@ -114,12 +137,8 @@ export function reviewSceneContinuity(
 
       // Check Death
       if (deathPredicates.has(fact.predicateKey.toLowerCase())) {
-        let deathTick: bigint | undefined = fact.validFromTick;
-        if (deathTick === undefined) {
-          if (typeof fact.value === 'bigint') deathTick = fact.value;
-          else if (typeof fact.value === 'number') deathTick = BigInt(fact.value);
-          else if (typeof fact.value === 'string' && /^-?\d+$/.test(fact.value)) deathTick = BigInt(fact.value);
-        }
+        let deathTick = parseNumericTick(fact.value);
+        if (deathTick === undefined) deathTick = fact.validFromTick;
         if (deathTick !== undefined && deathTick <= effectiveTick) {
           issues.push({
             code: 'DECEASED_CHARACTER',
@@ -158,6 +177,32 @@ export function reviewSceneContinuity(
               current = current.parentEntityId ? entityMap.get(current.parentEntityId) : undefined;
             }
 
+            if (!isSubLocation && relations.length > 0) {
+              const relTypeMap = relationTypes ? new Map(relationTypes.map((t) => [t.id, t])) : undefined;
+              const isLocatedInRel = relations.some((r) => {
+                if (r.canonStatus !== 'canon' && r.canonStatus !== 'pending') return false;
+                if (r.sourceEntityId !== scene.locationEntityId || r.targetEntityId !== fact.objectEntityId) return false;
+                if (r.validFromTick !== undefined && r.validFromTick > effectiveTick) return false;
+                if (r.validToTick !== undefined && r.validToTick <= effectiveTick) return false;
+                if (relTypeMap && relTypeMap.size > 0) {
+                  const rType = relTypeMap.get(r.relationTypeId);
+                  if (rType) {
+                    if (rType.category === 'spatial_containment') {
+                      // Explicitly classified as spatial containment
+                    } else if (rType.category) {
+                      return false;
+                    } else {
+                      const label = `${rType.forwardLabel || ''} ${rType.inverseLabel || ''}`.toLowerCase();
+                      const isSpatial = label.includes('位于') || label.includes('驻扎') || label.includes('所在') || label.includes('属于') || label.includes('境内') || label.includes('领土') || label.includes('管辖') || label.includes('part') || label.includes('contain') || label.includes('locat') || label.includes('inside');
+                      if (!isSpatial) return false;
+                    }
+                  }
+                }
+                return true;
+              });
+              if (isLocatedInRel) isSubLocation = true;
+            }
+
             if (!isSubLocation) {
               const knownLocName = entityMap.get(fact.objectEntityId)?.name ?? fact.objectEntityId;
               const sceneLocName = entityMap.get(scene.locationEntityId)?.name ?? scene.locationEntityId;
@@ -190,11 +235,8 @@ export function reviewSceneContinuity(
       if (claim.assertedByEntityId === scene.povCharacterId) continue;
       // If claim has an explicit whitelist of knowers and POV is not in it
       if (claim.knownByEntityIds && claim.knownByEntityIds.length > 0 && !claim.knownByEntityIds.includes(scene.povCharacterId)) {
-        const predicateNeedle = claim.predicateKey.toLowerCase();
-        const valueNeedle = typeof claim.value === 'string' ? claim.value.toLowerCase() : '';
-
-        const keyMatched = predicateNeedle.length > 3 && textToScan.includes(predicateNeedle);
-        const valueMatched = valueNeedle.length > 3 && textToScan.includes(valueNeedle);
+        const keyMatched = matchesTargetPhrase(textToScan, claim.predicateKey);
+        const valueMatched = typeof claim.value === 'string' && matchesTargetPhrase(textToScan, claim.value);
 
         if (keyMatched || valueMatched) {
           const povName = pov?.name ?? scene.povCharacterId;

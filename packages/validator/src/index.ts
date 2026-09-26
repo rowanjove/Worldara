@@ -1,6 +1,6 @@
 import { factsTemporallyConflict, parseFieldSchema, temporalRecordsConflict, validateEntityDocument } from '@world-codex/domain';
 import type { Entity, EntityType, Fact, Relation, RelationType, ValidationIssue, ValidationRule, World, WorldEvent } from '@world-codex/domain';
-import { evaluateRule } from './dsl';
+import { buildEvaluationIndices, evaluateRule } from './dsl';
 
 export * from './dsl';
 export * from './dependencies';
@@ -181,8 +181,9 @@ export function validateWorld(context: ValidationContext, customRules?: Validati
     const relationType = relationTypeMap.get(relation.relationTypeId);
     const forwardLabel = relationType?.forwardLabel.toLocaleLowerCase() ?? '';
     const inverseLabel = relationType?.inverseLabel.toLocaleLowerCase() ?? '';
-    const sourceIsParent = /(parent|father|mother)/.test(forwardLabel);
-    const targetIsParent = !sourceIsParent && /(parent|father|mother)/.test(inverseLabel);
+    const PARENT_LABEL_PATTERN = /(parent|father|mother|父母|父亲|母亲|生父|生母|养父|养母)/i;
+    const sourceIsParent = PARENT_LABEL_PATTERN.test(forwardLabel);
+    const targetIsParent = !sourceIsParent && PARENT_LABEL_PATTERN.test(inverseLabel);
     if (!sourceIsParent && !targetIsParent) continue;
     const parentBirth = birth.get(sourceIsParent ? relation.sourceEntityId : relation.targetEntityId);
     const childBirth = birth.get(sourceIsParent ? relation.targetEntityId : relation.sourceEntityId);
@@ -258,32 +259,48 @@ export function validateWorld(context: ValidationContext, customRules?: Validati
     }
   }
 
-  const cycleVisiting = new Set<string>();
   const cycleVisited = new Set<string>();
   const reportedCycleNodes = new Set<string>();
-  const checkCycle = (curr: string, path: string[]): void => {
-    if (cycleVisiting.has(curr)) {
-      if (!reportedCycleNodes.has(curr)) {
-        reportedCycleNodes.add(curr);
-        add({ ruleCode: 'CAUSAL_CYCLE', severity: 'blocker', subjectId: curr, relatedIds: [...path, curr], eventId: curr, message: 'Event causal cycle detected', evidence: [] });
+  const checkCycle = (startNode: string): void => {
+    if (cycleVisited.has(startNode)) return;
+    const stack: Array<{ node: string; edgeIndex: number }> = [{ node: startNode, edgeIndex: 0 }];
+    const onStack = new Set<string>([startNode]);
+    const path: string[] = [startNode];
+
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      const neighbors = causalForwardGraph.get(top.node) ?? [];
+      if (top.edgeIndex < neighbors.length) {
+        const next = neighbors[top.edgeIndex]!;
+        top.edgeIndex += 1;
+        if (onStack.has(next)) {
+          if (!reportedCycleNodes.has(next)) {
+            reportedCycleNodes.add(next);
+            add({ ruleCode: 'CAUSAL_CYCLE', severity: 'blocker', subjectId: next, relatedIds: [...path, next], eventId: next, message: 'Event causal cycle detected', evidence: [] });
+          }
+        } else if (!cycleVisited.has(next)) {
+          onStack.add(next);
+          path.push(next);
+          stack.push({ node: next, edgeIndex: 0 });
+        }
+      } else {
+        cycleVisited.add(top.node);
+        onStack.delete(top.node);
+        path.pop();
+        stack.pop();
       }
-      return;
     }
-    if (cycleVisited.has(curr)) return;
-    cycleVisiting.add(curr);
-    for (const next of causalForwardGraph.get(curr) ?? []) {
-      checkCycle(next, [...path, curr]);
-    }
-    cycleVisiting.delete(curr);
-    cycleVisited.add(curr);
   };
   for (const node of causalForwardGraph.keys()) {
-    checkCycle(node, []);
+    checkCycle(node);
   }
 
   const rulesToEvaluate = customRules ?? context.rules ?? [];
-  for (const rule of rulesToEvaluate) {
-    issues.push(...evaluateRule(rule, context));
+  if (rulesToEvaluate.length > 0) {
+    const indices = buildEvaluationIndices(context);
+    for (const rule of rulesToEvaluate) {
+      issues.push(...evaluateRule(rule, context, { indices }));
+    }
   }
 
   return issues;

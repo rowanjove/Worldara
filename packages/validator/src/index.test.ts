@@ -134,4 +134,16 @@ describe('deterministic validator', () => {
     const issues = validateWorld({ world, entities: [entity], entityTypes: [type], facts: [], relationTypes: [], relations: [], events: [evA, evB, evC] });
     expect(issues.some((issue) => issue.ruleCode === 'CAUSAL_CYCLE')).toBe(true);
   });
+
+  it('validates PARENT_AGE with Chinese relation label', () => {
+    const parentEntity = { ...entity, id: 'parent-1' };
+    const childEntity = { ...entity, id: 'child-1' };
+    const relType: RelationType = { id: 'rt-parent', worldId: world.id, forwardLabel: '父亲', inverseLabel: '子女', symmetric: false, sourceTypeIds: [], targetTypeIds: [] };
+    const rel: Relation = { id: 'rel-1', worldId: world.id, relationTypeId: relType.id, sourceEntityId: parentEntity.id, targetEntityId: childEntity.id, description: '', canonStatus: 'canon' };
+    const parentBirth: Fact = { id: 'fact-p', worldId: world.id, subjectEntityId: parentEntity.id, predicateKey: 'birth_tick', objectKind: 'scalar', value: 1000n, canonStatus: 'canon', sourceKind: 'manual' };
+    const childBirth: Fact = { id: 'fact-c', worldId: world.id, subjectEntityId: childEntity.id, predicateKey: 'birth_tick', objectKind: 'scalar', value: 1005n, canonStatus: 'canon', sourceKind: 'manual' };
+
+    const issues = validateWorld({ world, entities: [parentEntity, childEntity], entityTypes: [type], facts: [parentBirth, childBirth], relationTypes: [relType], relations: [rel], events: [] });
+    expect(issues.some((issue) => issue.ruleCode === 'PARENT_AGE')).toBe(true);
+  });
 });

@@ -18,3 +18,10 @@ coverage/
 /start.sh
 /docs/*.md
 /docs/*.yaml
+temp-browser-data/
+apps/web/out/
+out/
+src-tauri/bin/
+src-tauri/target/
+src-tauri/gen/
+app-icon.png

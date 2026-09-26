@@ -48,6 +48,15 @@ export function registerRepositoryContract(label: string, createRepository: () =
       expect((await app.listRevisions(world.id, 20)).length).toBeGreaterThanOrEqual(3);
     });
 
+    it('deletes draft entities and rejects deleting non-existent entities', async () => {
+      const { app } = setup();
+      const world = await app.createWorld({ name: 'Del', slug: uniqueSlug('del') });
+      const type = await app.createEntityType(world.id, { typeKey: 'item', label: 'Item', schema: {} }, 1n);
+      const entity = await app.createEntityDraft(world.id, { typeId: type.id, name: 'Potion', subtitle: '', parentEntityId: null, document: {}, documentText: '', tags: [] }, 2n);
+      await app.deleteEntity(world.id, entity.id, 3n);
+      await expect(app.getEntity(world.id, entity.id)).rejects.toThrow();
+    });
+
     it('stores facts, single-sided relations, events, and snapshot slices', async () => {
       const { app, temporal } = setup();
       const world = await app.createWorld({ name: 'Time', slug: uniqueSlug('time') });
@@ -73,6 +82,62 @@ export function registerRepositoryContract(label: string, createRepository: () =
       await expect(app.createEntityType(world.id, { typeKey: 'x', label: 'X', schema: {} }, 2n)).rejects.toThrow();
       await app.removeWorld(world.id);
       await expect(app.getWorld(world.id)).rejects.toThrow(/not found/i);
+    });
+
+    it('supports filtered queries for entities, facts, relations, and events', async () => {
+      const { app, temporal, repo } = setup();
+      const world = await app.createWorld({ name: 'Filtered', slug: uniqueSlug('filtered') });
+      const type = await app.createEntityType(world.id, { typeKey: 'person', label: 'Person', schema: {} }, 1n);
+      const e1 = await app.createEntityDraft(world.id, { typeId: type.id, name: 'Hero 1', subtitle: '', parentEntityId: null, document: {}, documentText: '', tags: [] }, 2n);
+      const e2 = await app.createEntityDraft(world.id, { typeId: type.id, name: 'Hero 2', subtitle: '', parentEntityId: null, document: {}, documentText: '', tags: [] }, 3n);
+
+      const listedEntities = await repo.listEntities(world.id, { entityIds: [e1.id] });
+      expect(listedEntities).toHaveLength(1);
+      expect(listedEntities[0]?.id).toBe(e1.id);
+
+      await temporal.createFact(world.id, { subjectEntityId: e1.id, predicateKey: 'age', objectKind: 'scalar', value: 20, sourceKind: 'manual', validFromTick: 0n, validToTick: 10n }, 4n);
+      await temporal.createFact(world.id, { subjectEntityId: e2.id, predicateKey: 'age', objectKind: 'scalar', value: 30, sourceKind: 'manual', validFromTick: 50n, validToTick: 60n }, 5n);
+
+      // Filter facts by subjectEntityId
+      const e1Facts = await repo.listFacts(world.id, { subjectEntityId: e1.id });
+      expect(e1Facts).toHaveLength(1);
+      expect(e1Facts[0]?.subjectEntityId).toBe(e1.id);
+
+      // Filter facts by tick range
+      const earlyFacts = await repo.listFacts(world.id, { fromTick: 0n, toTick: 20n });
+      expect(earlyFacts).toHaveLength(1);
+      expect(earlyFacts[0]?.subjectEntityId).toBe(e1.id);
+
+      const lateFacts = await repo.listFacts(world.id, { fromTick: 40n, toTick: 70n });
+      expect(lateFacts).toHaveLength(1);
+      expect(lateFacts[0]?.subjectEntityId).toBe(e2.id);
+
+      const relType = await temporal.createRelationType(world.id, { forwardLabel: 'knows', inverseLabel: 'known by' }, 6n);
+      await temporal.createRelation(world.id, { sourceEntityId: e1.id, targetEntityId: e2.id, relationTypeId: relType.id, validFromTick: 10n, validToTick: 20n, description: '' }, 7n);
+
+      const activeRel = await repo.listRelations(world.id, { atTick: 15n });
+      expect(activeRel).toHaveLength(1);
+
+      const inactiveRel = await repo.listRelations(world.id, { atTick: 25n });
+      expect(inactiveRel).toHaveLength(0);
+
+      await temporal.createEvent(world.id, { name: 'Meeting', eventType: 'summit', startTick: 15n, endTick: 25n, participantIds: [e1.id], locationEntityIds: [], causeEventIds: [], resultEventIds: [], effects: [], description: '' }, 8n);
+
+      const eventsInRange = await repo.listEvents(world.id, { fromTick: 10n, toTick: 20n });
+      expect(eventsInRange).toHaveLength(1);
+
+      const eventsOutOfRange = await repo.listEvents(world.id, { fromTick: 30n, toTick: 40n });
+      expect(eventsOutOfRange).toHaveLength(0);
+    });
+
+    it('creates, lists, and deletes map features with revision progression', async () => {
+      const { app } = setup();
+      const world = await app.createWorld({ name: 'Atlas', slug: uniqueSlug('atlas') });
+      const map = await app.createMap(world.id, { name: 'Mainland', crs: 'CRS.Simple', width: 1000, height: 800 }, 1n);
+      const feature = await app.createMapFeature(world.id, map.id, { kind: 'marker', geometry: { type: 'Point', coordinates: [100, 200] }, properties: {} }, 2n);
+      expect(await app.listMapFeatures(world.id, map.id)).toHaveLength(1);
+      await app.deleteMapFeature(world.id, map.id, feature.id, 3n);
+      expect(await app.listMapFeatures(world.id, map.id)).toHaveLength(0);
     });
   });
 }

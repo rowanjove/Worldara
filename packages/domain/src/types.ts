@@ -149,6 +149,7 @@ export interface RelationType {
   symmetric: boolean;
   sourceTypeIds: string[];
   targetTypeIds: string[];
+  category?: 'spatial_containment' | 'social' | 'causal' | 'custom';
 }
 
 export interface Relation {

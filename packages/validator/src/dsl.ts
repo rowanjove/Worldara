@@ -10,8 +10,15 @@ import type {
 } from '@world-codex/domain';
 import type { ValidationContext } from './index';
 
+export interface EvaluationIndices {
+  factsBySubject: Map<string, Fact[]>;
+  relationsByEntity: Map<string, Relation[]>;
+  eventsByParticipant: Map<string, WorldEvent[]>;
+}
+
 export interface EvaluateRuleOptions {
   includeDrafts?: boolean;
+  indices?: EvaluationIndices;
 }
 
 const filterCanon = <T extends { canonStatus?: string }>(items: T[]): T[] =>
@@ -22,6 +29,53 @@ const filterAllActive = <T extends { canonStatus?: string }>(items: T[]): T[] =>
 
 function getFilter(options?: EvaluateRuleOptions) {
   return options?.includeDrafts ? filterAllActive : filterCanon;
+}
+
+export function buildEvaluationIndices(context: ValidationContext, options?: EvaluateRuleOptions): EvaluationIndices {
+  const filter = getFilter(options);
+  const factsBySubject = new Map<string, Fact[]>();
+  for (const fact of filter(context.facts)) {
+    let list = factsBySubject.get(fact.subjectEntityId);
+    if (!list) {
+      list = [];
+      factsBySubject.set(fact.subjectEntityId, list);
+    }
+    list.push(fact);
+  }
+
+  const relationsByEntity = new Map<string, Relation[]>();
+  for (const rel of filter(context.relations)) {
+    let srcList = relationsByEntity.get(rel.sourceEntityId);
+    if (!srcList) {
+      srcList = [];
+      relationsByEntity.set(rel.sourceEntityId, srcList);
+    }
+    srcList.push(rel);
+
+    if (rel.targetEntityId !== rel.sourceEntityId) {
+      let tgtList = relationsByEntity.get(rel.targetEntityId);
+      if (!tgtList) {
+        tgtList = [];
+        relationsByEntity.set(rel.targetEntityId, tgtList);
+      }
+      tgtList.push(rel);
+    }
+  }
+
+  const eventsByParticipant = new Map<string, WorldEvent[]>();
+  for (const event of filter(context.events)) {
+    if (!event.participantIds) continue;
+    for (const pId of event.participantIds) {
+      let list = eventsByParticipant.get(pId);
+      if (!list) {
+        list = [];
+        eventsByParticipant.set(pId, list);
+      }
+      list.push(event);
+    }
+  }
+
+  return { factsBySubject, relationsByEntity, eventsByParticipant };
 }
 
 function parseNumeric(val: unknown): bigint | number | null {
@@ -93,9 +147,10 @@ function resolveValue(targetKind: RuleTargetKind, item: unknown, key: string, is
   if (isFact) {
     if (targetKind === 'entity') {
       const entityId = String(record.id);
-      const foundFact = filter(context.facts).find(
-        (f) => f.subjectEntityId === entityId && f.predicateKey === key
-      );
+      const facts = options?.indices
+        ? (options.indices.factsBySubject.get(entityId) ?? [])
+        : filter(context.facts).filter((f) => f.subjectEntityId === entityId);
+      const foundFact = facts.find((f) => f.predicateKey === key);
       if (!foundFact) return undefined;
       return foundFact.objectKind === 'entity' ? foundFact.objectEntityId : foundFact.value;
     }
@@ -138,9 +193,10 @@ function resolveValue(targetKind: RuleTargetKind, item: unknown, key: string, is
     }
     // Fallback: check facts of entity
     const entityId = String(record.id);
-    const foundFact = filter(context.facts).find(
-      (f) => f.subjectEntityId === entityId && f.predicateKey === key
-    );
+    const facts = options?.indices
+      ? (options.indices.factsBySubject.get(entityId) ?? [])
+      : filter(context.facts).filter((f) => f.subjectEntityId === entityId);
+    const foundFact = facts.find((f) => f.predicateKey === key);
     if (foundFact) {
       return foundFact.objectKind === 'entity' ? foundFact.objectEntityId : foundFact.value;
     }
@@ -208,15 +264,21 @@ export function evaluateCondition(
     let count = 0;
 
     if (target === 'facts') {
-      const facts = filter(context.facts).filter((f) => f.subjectEntityId === itemId);
+      const facts = options?.indices
+        ? (options.indices.factsBySubject.get(itemId) ?? [])
+        : filter(context.facts).filter((f) => f.subjectEntityId === itemId);
       count = where ? facts.filter((f) => evaluateCondition(where, context, f, 'fact', options)).length : facts.length;
     } else if (target === 'relations') {
-      const relations = filter(context.relations).filter(
-        (r) => r.sourceEntityId === itemId || r.targetEntityId === itemId
-      );
+      const relations = options?.indices
+        ? (options.indices.relationsByEntity.get(itemId) ?? [])
+        : filter(context.relations).filter(
+            (r) => r.sourceEntityId === itemId || r.targetEntityId === itemId
+          );
       count = where ? relations.filter((r) => evaluateCondition(where, context, r, 'relation', options)).length : relations.length;
     } else if (target === 'events') {
-      const events = filter(context.events).filter((e) => e.participantIds.includes(itemId));
+      const events = options?.indices
+        ? (options.indices.eventsByParticipant.get(itemId) ?? [])
+        : filter(context.events).filter((e) => e.participantIds.includes(itemId));
       count = where ? events.filter((e) => evaluateCondition(where, context, e, 'event', options)).length : events.length;
     } else if (target === 'participants') {
       const pIds = Array.isArray(record?.participantIds) ? (record.participantIds as string[]) : [];
@@ -262,7 +324,11 @@ export function evaluateCondition(
     const record = item as Record<string, unknown>;
     const entityId = String(record?.id ?? '');
 
-    const matching = filter(context.relations).filter((rel) => {
+    const candidatePool = options?.indices
+      ? (options.indices.relationsByEntity.get(entityId) ?? [])
+      : filter(context.relations);
+
+    const matching = candidatePool.filter((rel) => {
       if (direction === 'outgoing' && rel.sourceEntityId !== entityId) return false;
       if (direction === 'incoming' && rel.targetEntityId !== entityId) return false;
       if (direction === 'both' && rel.sourceEntityId !== entityId && rel.targetEntityId !== entityId) return false;
@@ -291,9 +357,14 @@ export function evaluateCondition(
     const targetNum = parseNumeric(targetTick);
     if (targetNum === null) return true;
 
-    const fromBig = fromNum !== null ? BigInt(fromNum) : -(1n << 63n);
-    const toBig = toNum !== null ? BigInt(toNum) : 1n << 63n;
-    const checkBig = BigInt(targetNum);
+    const toBigIntSafe = (num: bigint | number): bigint => {
+      if (typeof num === 'bigint') return num;
+      return BigInt(Math.floor(num));
+    };
+
+    const fromBig = fromNum !== null ? toBigIntSafe(fromNum) : -(1n << 63n);
+    const toBig = toNum !== null ? toBigIntSafe(toNum) : 1n << 63n;
+    const checkBig = toBigIntSafe(targetNum);
 
     return checkBig >= fromBig && checkBig < toBig;
   }
@@ -305,6 +376,8 @@ export function evaluateRule(rule: ValidationRule, context: ValidationContext, o
   if (!rule.enabled) return [];
   const filter = getFilter(options);
   const issues: ValidationIssue[] = [];
+  const indices = options?.indices ?? buildEvaluationIndices(context, options);
+  const effectiveOptions: EvaluateRuleOptions = { ...options, indices };
 
   let candidates: unknown[] = [];
   if (rule.target === 'entity') {
@@ -336,11 +409,11 @@ export function evaluateRule(rule: ValidationRule, context: ValidationContext, o
   }
 
   for (const item of candidates) {
-    if (rule.when && !evaluateCondition(rule.when, context, item, rule.target, options)) {
+    if (rule.when && !evaluateCondition(rule.when, context, item, rule.target, effectiveOptions)) {
       continue;
     }
 
-    const passed = evaluateCondition(rule.assert, context, item, rule.target, options);
+    const passed = evaluateCondition(rule.assert, context, item, rule.target, effectiveOptions);
     if (!passed) {
       const record = item as Record<string, unknown>;
       const itemId = String(record.id ?? context.world.id);

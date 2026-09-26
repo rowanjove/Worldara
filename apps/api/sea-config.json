@@ -1,0 +1,5 @@
+{
+  "main": "apps/api/dist/standalone-server.js",
+  "output": "apps/api/dist/sea-prep.blob",
+  "disableExperimentalSEAWarning": true
+}

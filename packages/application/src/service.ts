@@ -3,6 +3,7 @@ import {
   assertParentIsAllowed,
   assertWorldName,
   assertValidFieldSchema,
+  applyDocumentMigrations,
   applySchemaMigrations,
   collectEntityText,
   DomainError,
@@ -44,6 +45,7 @@ import {
   type ForeshadowingReviewIssue,
   type Fact,
   type Relation,
+  type RelationType,
   type Claim,
 } from '@world-codex/domain';
 import { reviewSceneContinuity } from './continuity';
@@ -53,7 +55,12 @@ import type { Asset } from '@world-codex/domain';
 
 export class WorldApplicationService {
   constructor(
-    private readonly repository: WorldRepository & { listFacts?: (worldId: string) => Promise<Fact[]>; listRelations?: (worldId: string) => Promise<Relation[]>; listClaims?: (worldId: string) => Promise<Claim[]> },
+    private readonly repository: WorldRepository & {
+      listFacts?: (worldId: string) => Promise<Fact[]>;
+      listRelations?: (worldId: string) => Promise<Relation[]>;
+      listRelationTypes?: (worldId: string) => Promise<RelationType[]>;
+      listClaims?: (worldId: string) => Promise<Claim[]>;
+    },
     private readonly ids: IdGenerator,
     private readonly clock: Clock,
   ) {}
@@ -238,6 +245,19 @@ export class WorldApplicationService {
     return this.repository.updateEntity(worldId, entityId, expectedWorldRevision, safePatch, this.clock.now());
   }
 
+  async deleteEntity(worldId: string, entityId: string, expectedWorldRevision: bigint): Promise<void> {
+    const current = await this.getEntity(worldId, entityId);
+    if (current.canonStatus === 'canon') {
+      throw new DomainError('VALIDATION_ERROR', 'Canon entities cannot be directly deleted; archive or retcon first');
+    }
+    const worldEntities = await this.repository.listEntities(worldId);
+    const children = worldEntities.filter((e) => e.parentEntityId === entityId);
+    if (children.length > 0) {
+      throw new DomainError('VALIDATION_ERROR', 'Cannot delete entity with child entities', { childIds: children.map((c) => c.id) });
+    }
+    return this.repository.deleteEntity(worldId, entityId, expectedWorldRevision);
+  }
+
   async createEntityDraft(worldId: string, input: Omit<CreateEntityInput, 'id' | 'worldId' | 'now'>, expectedWorldRevision: bigint): Promise<Entity> {
     assertNonEmpty(input.name, 'name');
     const world = await this.getWorld(worldId);
@@ -308,7 +328,20 @@ export class WorldApplicationService {
     if (!type) throw new DomainError('NOT_FOUND', 'Entity type not found', { entityTypeId });
     const nextSchema = applySchemaMigrations(type.schema, operations);
     assertValidFieldSchema(nextSchema);
-    return this.createEntityTypeVersion(worldId, entityTypeId, nextSchema, expectedWorldRevision);
+    const version = await this.createEntityTypeVersion(worldId, entityTypeId, nextSchema, expectedWorldRevision);
+    const entities = (await this.listEntities(worldId)).filter((candidate) => candidate.typeId === entityTypeId);
+    let currentRevision = (await this.getWorld(worldId)).revision;
+    for (const entity of entities) {
+      const migratedDoc = applyDocumentMigrations(entity.document, operations);
+      if (JSON.stringify(migratedDoc) !== JSON.stringify(entity.document)) {
+        await this.repository.updateEntity(worldId, entity.id, currentRevision, {
+          document: migratedDoc,
+          documentText: collectEntityText({ documentText: entity.documentText, document: migratedDoc }),
+        }, this.clock.now());
+        currentRevision += 1n;
+      }
+    }
+    return version;
   }
   async search(worldId: string, query: string, limit = 50): Promise<SearchResult[]> { await this.getWorld(worldId); return this.repository.search(worldId, query, limit); }
 
@@ -324,6 +357,10 @@ export class WorldApplicationService {
   }
 
   async listMaps(worldId: string): Promise<import('@world-codex/domain').WorldMap[]> { await this.getWorld(worldId); return this.repository.listMaps(worldId); }
+  async deleteMap(worldId: string, mapId: string, expectedWorldRevision: bigint): Promise<void> {
+    await this.getWorld(worldId);
+    return this.repository.deleteMap(worldId, mapId, expectedWorldRevision);
+  }
   async createMapLayer(worldId: string, mapId: string, input: { name: string; kind: import('@world-codex/domain').MapLayer['kind']; sortOrder?: number; visible?: boolean; opacity?: number; style?: Record<string, unknown> }, expectedWorldRevision: bigint): Promise<import('@world-codex/domain').MapLayer> {
     if (!input.name.trim() || input.name.trim().length > 200) throw new DomainError('VALIDATION_ERROR', 'Map layer name must be between 1 and 200 characters');
     if (!Number.isInteger(input.sortOrder ?? 0) || (input.sortOrder ?? 0) < 0) throw new DomainError('VALIDATION_ERROR', 'Map layer sortOrder must be a non-negative integer');
@@ -357,10 +394,21 @@ export class WorldApplicationService {
     return this.repository.createMapFeatures(inputs.map((input) => ({ id: this.ids.next(), worldId, mapId, ...(input.layerId === undefined ? {} : { layerId: input.layerId }), ...(input.entityId === undefined ? {} : { entityId: input.entityId }), kind: input.kind, geometry: input.geometry, properties: input.properties ?? {}, ...(input.validFromTick === undefined ? {} : { validFromTick: input.validFromTick }), ...(input.validToTick === undefined ? {} : { validToTick: input.validToTick }), now })), expectedWorldRevision);
   }
 
+  async replaceMapFeatures(worldId: string, mapId: string, inputs: Array<{ layerId?: string; entityId?: string; kind: import('@world-codex/domain').MapFeature['kind']; geometry: Record<string, unknown>; properties?: Record<string, unknown>; validFromTick?: bigint; validToTick?: bigint }>, expectedWorldRevision: bigint): Promise<import('@world-codex/domain').MapFeature[]> {
+    await this.getWorld(worldId);
+    const now = this.clock.now();
+    return this.repository.replaceMapFeatures(inputs.map((input) => ({ id: this.ids.next(), worldId, mapId, ...(input.layerId === undefined ? {} : { layerId: input.layerId }), ...(input.entityId === undefined ? {} : { entityId: input.entityId }), kind: input.kind, geometry: input.geometry, properties: input.properties ?? {}, ...(input.validFromTick === undefined ? {} : { validFromTick: input.validFromTick }), ...(input.validToTick === undefined ? {} : { validToTick: input.validToTick }), now })), expectedWorldRevision);
+  }
+
   async listMapFeatures(worldId: string, mapId: string): Promise<import('@world-codex/domain').MapFeature[]> {
     await this.getWorld(worldId);
     if (!(await this.repository.listMaps(worldId)).some((map) => map.id === mapId)) throw new DomainError('NOT_FOUND', 'Map not found', { mapId });
     return this.repository.listMapFeatures(worldId, mapId);
+  }
+
+  async deleteMapFeature(worldId: string, mapId: string, featureId: string, expectedWorldRevision: bigint): Promise<void> {
+    await this.getWorld(worldId);
+    return this.repository.deleteMapFeature(worldId, mapId, featureId, expectedWorldRevision);
   }
 
   // --- Narrative: Works ---
@@ -652,14 +700,16 @@ export class WorldApplicationService {
   // --- Narrative: Foreshadowing Audit ---
   async auditForeshadowings(worldId: string): Promise<ForeshadowingAuditResult> {
     await this.getWorld(worldId);
-    const [foreshadowings, scenes, plotlines] = await Promise.all([
+    const [foreshadowings, scenes, plotlines, chapters] = await Promise.all([
       this.repository.listForeshadowings(worldId),
       this.repository.listScenes(worldId),
       this.repository.listPlotlines(worldId),
+      this.repository.listChapters ? this.repository.listChapters(worldId) : Promise.resolve([]),
     ]);
 
     const sceneMap = new Map(scenes.map((s) => [s.id, s]));
     const plotlineMap = new Map(plotlines.map((p) => [p.id, p]));
+    const chapterMap = new Map(chapters.map((c) => [c.id, c]));
 
     let openCount = 0;
     let resolvedCount = 0;
@@ -727,23 +777,30 @@ export class WorldApplicationService {
               `Payoff scene: ${payoffScene.id} at tick ${payoffTick.toString()}`,
             ],
           });
-        } else if (
-          setupScene.workId === payoffScene.workId &&
-          setupScene.chapterId === payoffScene.chapterId &&
-          payoffScene.orderIndex < setupScene.orderIndex
-        ) {
-          issues.push({
-            code: 'PREMATURE_PAYOFF',
-            severity: 'blocker',
-            foreshadowingId: f.id,
-            setupSceneId: setupScene.id,
-            payoffSceneId: payoffScene.id,
-            message: `Payoff scene orderIndex (${payoffScene.orderIndex}) is earlier than setup scene orderIndex (${setupScene.orderIndex}) within the same chapter.`,
-            evidence: [
-              `Setup scene order: ${setupScene.orderIndex}`,
-              `Payoff scene order: ${payoffScene.orderIndex}`,
-            ],
-          });
+        } else if (setupScene.workId && setupScene.workId === payoffScene.workId) {
+          const setupChapter = chapterMap.get(setupScene.chapterId);
+          const payoffChapter = chapterMap.get(payoffScene.chapterId);
+          const setupChapterOrder = setupChapter?.orderIndex ?? 0;
+          const payoffChapterOrder = payoffChapter?.orderIndex ?? 0;
+
+          const isEarlier =
+            payoffChapterOrder < setupChapterOrder ||
+            (payoffChapterOrder === setupChapterOrder && payoffScene.orderIndex < setupScene.orderIndex);
+
+          if (isEarlier) {
+            issues.push({
+              code: 'PREMATURE_PAYOFF',
+              severity: 'blocker',
+              foreshadowingId: f.id,
+              setupSceneId: setupScene.id,
+              payoffSceneId: payoffScene.id,
+              message: `Payoff scene appears earlier in narrative sequence than setup scene for foreshadowing "${f.title}".`,
+              evidence: [
+                `Setup scene: chapter ${setupChapterOrder}, scene ${setupScene.orderIndex}`,
+                `Payoff scene: chapter ${payoffChapterOrder}, scene ${payoffScene.orderIndex}`,
+              ],
+            });
+          }
         }
       }
 
@@ -802,14 +859,15 @@ export class WorldApplicationService {
     const world = await this.getWorld(worldId);
     const scene = await this.repository.getScene(worldId, sceneId);
     if (!scene) throw new DomainError('NOT_FOUND', 'Scene not found', { sceneId });
-    const [entities, facts, relations, claims, foreshadowings] = await Promise.all([
+    const [entities, facts, relations, relationTypes, claims, foreshadowings] = await Promise.all([
       this.repository.listEntities(worldId),
       this.repository.listFacts ? this.repository.listFacts(worldId) : Promise.resolve([]),
       this.repository.listRelations ? this.repository.listRelations(worldId) : Promise.resolve([]),
+      this.repository.listRelationTypes ? this.repository.listRelationTypes(worldId) : Promise.resolve([]),
       this.repository.listClaims ? this.repository.listClaims(worldId) : Promise.resolve([]),
       this.repository.listForeshadowings ? this.repository.listForeshadowings(worldId) : Promise.resolve([]),
     ]);
-    const reviewResult = reviewSceneContinuity(world, scene, entities, facts, relations, claims);
+    const reviewResult = reviewSceneContinuity(world, scene, entities, facts, relations, claims, relationTypes);
 
     // Foreshadowing checks for this specific scene
     const effectiveTick = scene.sceneTick ?? world.currentTick;

@@ -1,3 +1,5 @@
+'use client';
+
 import React, { useState } from 'react';
 import type { World, EntityType, RelationType, SchemaField, ValidationRule } from '../../lib/types';
 import { Button } from '../ui/Button';
@@ -6,7 +8,78 @@ import { Badge } from '../ui/Badge';
 import { AiAssistantModal } from '../common/AiAssistantModal';
 import { buildSchemaFieldPrompt } from '../../lib/promptCompiler';
 import { extractJsonFromText } from '../../lib/jsonExtractor';
-import { IconSchema, IconNetwork, IconPlus, IconQuill } from '../ui/Icons';
+import { IconSchema, IconNetwork, IconPlus, IconQuill, IconTerminal, IconCopy, IconCheck, IconScale, IconLightbulb } from '../ui/Icons';
+import { formatEntityTypeLabel, formatFieldType } from '../../lib/entityTypes';
+import { RuleVisualBuilder } from './RuleVisualBuilder';
+
+export function explainRuleAssert(assert: Record<string, unknown> | undefined): {
+  typeIcon: string;
+  typeLabel: string;
+  summary: string;
+} {
+  if (!assert || typeof assert !== 'object') {
+    return { typeIcon: '📜', typeLabel: '世界准则', summary: '通用世界观规则约束' };
+  }
+
+  const d = (assert as any).duration_between;
+  if (d) {
+    if (d.gte === 0 && Object.keys(d).length === 3) {
+      return {
+        typeIcon: '📅',
+        typeLabel: '时间先后',
+        summary: `时序先后：要求「${d.from || '起始时刻'}」必须早于或等于「${d.to || '结束时刻'}」`,
+      };
+    }
+    const op = ['lte', 'gte', 'lt', 'gt', 'equals'].find((k) => k in d);
+    const opSymbol = op === 'lte' ? '≤' : op === 'gte' ? '≥' : op === 'lt' ? '<' : op === 'gt' ? '>' : '=';
+    return {
+      typeIcon: '⏳',
+      typeLabel: '历时跨度',
+      summary: `历时间隔：要求「${d.from || '起始时刻'}」至「${d.to || '结束时刻'}」时差 ${opSymbol} ${d[op || 'lte']} 刻度/年`,
+    };
+  }
+
+  const r = (assert as any).relation_exists;
+  if (r) {
+    const dir = r.direction === 'incoming' ? '← 被动指向' : r.direction === 'both' ? '⇄ 双向连接' : '→ 主动指向';
+    return {
+      typeIcon: '🔗',
+      typeLabel: '拓扑连接',
+      summary: `拓扑约束：必须具备名为「${r.forwardLabel || '指定关系'}」的连接（${dir}）`,
+    };
+  }
+
+  const c = (assert as any).count;
+  if (c) {
+    const targetMap: Record<string, string> = { relations: '关联关系', events: '历史事件', facts: '设定事实', participants: '参与者' };
+    const op = ['lte', 'gte', 'equals'].find((k) => k in c);
+    const opSymbol = op === 'lte' ? '≤' : op === 'gte' ? '≥' : '=';
+    return {
+      typeIcon: '🔢',
+      typeLabel: '数量配额',
+      summary: `配额上限：关联的 ${targetMap[c.target] || c.target} 数量必须 ${opSymbol} ${c[op || 'lte']} 条`,
+    };
+  }
+
+  const f = (assert as any).field;
+  if (f) {
+    if ((assert as any).exists) {
+      return { typeIcon: '🏷️', typeLabel: '字段存在', summary: `属性必须已定义：实体「${f}」字段不可留空` };
+    }
+    if ((assert as any).not_exists) {
+      return { typeIcon: '🏷️', typeLabel: '字段排他', summary: `属性排他：实体「${f}」字段必须留空` };
+    }
+    const op = ['lte', 'gte', 'equals'].find((k) => k in assert);
+    const opSymbol = op === 'lte' ? '≤' : op === 'gte' ? '≥' : '=';
+    return {
+      typeIcon: '🏷️',
+      typeLabel: '属性数值',
+      summary: `属性约束：实体「${f}」字段数值必须 ${opSymbol} ${(assert as any)[op || 'equals']}`,
+    };
+  }
+
+  return { typeIcon: '📜', typeLabel: '世界规则', summary: '自定义世界观设定约束与完整性校验' };
+}
 
 interface SchemaWorkspaceProps {
   world?: World | undefined;
@@ -54,9 +127,12 @@ export function SchemaWorkspace({
   const [symmetric, setSymmetric] = useState(false);
   const [savingRel, setSavingRel] = useState(false);
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
-  const [ruleName, setRuleName] = useState('');
-  const [ruleMessage, setRuleMessage] = useState('');
+  const [ruleName, setRuleName] = useState('凡人寿命上限');
+  const [ruleMessage, setRuleMessage] = useState('凡人的寿命间隔不得超过 180 年');
   const [ruleAssert, setRuleAssert] = useState('{"duration_between":{"from":"birth_date","to":"death_date","lte":180}}');
+  const [ruleIsExpert, setRuleIsExpert] = useState(false);
+  const [ruleCopiedId, setRuleCopiedId] = useState<string | null>(null);
+  const [expandedRuleIds, setExpandedRuleIds] = useState<Record<string, boolean>>({});
   const [savingRule, setSavingRule] = useState(false);
 
   // 预设模板
@@ -199,49 +275,54 @@ export function SchemaWorkspace({
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <IconSchema size={16} style={{ color: 'var(--accent)' }} />
               <h2 style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
-                本体论 Schema 体系与规则工坊 (World Schema)
+                世界模型与规则体系 (World Schema & Rules)
               </h2>
             </div>
             <p style={{ fontSize: '11px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
-              定义世界的本体论骨架：自定义实体动态属性字段契约与实体间关系类型拓扑。
+              设定世界的核心架构：自定义实体属性字段规范、实体关联拓扑与逻辑约束规则。
             </p>
           </div>
 
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             <div style={{ display: 'flex', background: 'var(--bg-app)', borderRadius: 'var(--radius-md)', padding: '2px', border: '1px solid var(--border-subtle)' }}>
               <button
                 className={`btn btn-sm ${activeTab === 'entityTypes' ? 'btn-secondary' : 'btn-ghost'}`}
                 onClick={() => setActiveTab('entityTypes')}
+                style={{ minWidth: '108px', justifyContent: 'center' }}
               >
-                实体类型 Schema ({entityTypes.length})
+                实体类型 ({entityTypes.length})
               </button>
               <button
                 className={`btn btn-sm ${activeTab === 'relationTypes' ? 'btn-secondary' : 'btn-ghost'}`}
                 onClick={() => setActiveTab('relationTypes')}
+                style={{ minWidth: '108px', justifyContent: 'center' }}
               >
-                关系类型定义 ({relationTypes.length})
+                关系类型 ({relationTypes.length})
               </button>
               <button
                 className={`btn btn-sm ${activeTab === 'rules' ? 'btn-secondary' : 'btn-ghost'}`}
                 onClick={() => setActiveTab('rules')}
+                style={{ minWidth: '108px', justifyContent: 'center' }}
               >
                 世界规则 ({rules.length})
               </button>
             </div>
 
-            {activeTab === 'entityTypes' ? (
-              <Button variant="gold" onClick={() => setTypeModalOpen(true)} disabled={disabled} icon={<IconPlus size={13} />}>
-                定义实体类型
-              </Button>
-            ) : activeTab === 'relationTypes' ? (
-              <Button variant="gold" onClick={() => setRelModalOpen(true)} disabled={disabled} icon={<IconPlus size={13} />}>
-                定义关系类型
-              </Button>
-            ) : (
-              <Button variant="gold" onClick={() => setRuleModalOpen(true)} disabled={disabled} icon={<IconPlus size={13} />}>
-                添加规则
-              </Button>
-            )}
+            <div style={{ minWidth: '128px', display: 'flex', justifyContent: 'flex-end' }}>
+              {activeTab === 'entityTypes' ? (
+                <Button variant="gold" onClick={() => setTypeModalOpen(true)} disabled={disabled} icon={<IconPlus size={13} />} style={{ width: '100%', justifyContent: 'center' }}>
+                  定义实体类型
+                </Button>
+              ) : activeTab === 'relationTypes' ? (
+                <Button variant="gold" onClick={() => setRelModalOpen(true)} disabled={disabled} icon={<IconPlus size={13} />} style={{ width: '100%', justifyContent: 'center' }}>
+                  定义关系类型
+                </Button>
+              ) : (
+                <Button variant="gold" onClick={() => setRuleModalOpen(true)} disabled={disabled} icon={<IconPlus size={13} />} style={{ width: '100%', justifyContent: 'center' }}>
+                  添加规则
+                </Button>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -249,20 +330,139 @@ export function SchemaWorkspace({
       {activeTab === 'rules' ? (
         rules.length === 0 ? (
           <div className="empty-state">
-            <div className="empty-state-title">尚无世界自定义规则</div>
-            <p className="empty-state-desc">用 JSON AST 描述寿命上限、职位唯一等世界规则。禁止执行任意 JavaScript。</p>
+            <div className="empty-state-icon">
+              <IconScale size={28} />
+            </div>
+            <div className="empty-state-title">尚未配置世界逻辑规则</div>
+            <p className="empty-state-desc">
+              通过可视化向导或规则 DSL，配置寿命上限、时序先后、职位唯一性等世界设定约束。
+            </p>
+            <Button
+              variant="gold"
+              onClick={() => setRuleModalOpen(true)}
+              disabled={disabled}
+              icon={<IconPlus size={13} />}
+            >
+              确立第一条规则
+            </Button>
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {rules.map((rule) => (
-              <div key={rule.id} className="panel-card" style={{ marginBottom: 0, padding: '14px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
-                  <strong>{rule.name}</strong>
-                  <span className="badge badge-neutral">{rule.severity} · {rule.target}</span>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {rules.map((rule) => {
+              const explanation = explainRuleAssert(rule.assert);
+              const isExpanded = !!expandedRuleIds[rule.id];
+              const isCopied = ruleCopiedId === rule.id;
+
+              return (
+                <div
+                  key={rule.id}
+                  className="panel-card"
+                  style={{
+                    marginBottom: 0,
+                    padding: '16px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span style={{ fontSize: '18px' }}>{explanation.typeIcon}</span>
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <strong style={{ fontSize: '14px', color: 'var(--text-primary)' }}>{rule.name}</strong>
+                          <Badge variant="neutral" size="sm">{explanation.typeLabel}</Badge>
+                        </div>
+                        {rule.message && (
+                          <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                            {rule.message}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <Badge
+                        variant={rule.severity === 'error' ? 'retconned' : rule.severity === 'warning' ? 'pending' : 'draft'}
+                        size="sm"
+                      >
+                        {rule.severity === 'error' ? '严重错误 (Error)' : rule.severity === 'warning' ? '警告冲突 (Warning)' : '创作建议 (Suggestion)'}
+                      </Badge>
+                      <Badge variant="neutral" size="sm">
+                        靶标: {rule.target}
+                      </Badge>
+                    </div>
+                  </div>
+
+                  {/* 规则白话文自然语言解读卡片 */}
+                  <div
+                    style={{
+                      padding: '8px 12px',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'rgba(16, 185, 129, 0.08)',
+                      border: '1px solid rgba(16, 185, 129, 0.2)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      fontSize: '12px',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <IconLightbulb size={14} style={{ color: '#10b981', flexShrink: 0 }} />
+                    <span style={{ color: '#10b981', fontWeight: 600 }}>白话文解读:</span>
+                    <span>{explanation.summary}</span>
+                  </div>
+
+                  {/* 底部控制：展开查看 JSON 语法树 */}
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => {
+                        const json = JSON.stringify(rule.assert, null, 2);
+                        navigator.clipboard.writeText(json);
+                        setRuleCopiedId(rule.id);
+                        setTimeout(() => setRuleCopiedId(null), 2000);
+                      }}
+                      style={{ fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      {isCopied ? <IconCheck size={12} style={{ color: '#10b981' }} /> : <IconCopy size={12} />}
+                      <span>{isCopied ? '已复制 JSON' : '复制 JSON'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setExpandedRuleIds((p) => ({ ...p, [rule.id]: !p[rule.id] }))}
+                      style={{ fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      <IconTerminal size={12} />
+                      <span>{isExpanded ? '收起 AST 语法树' : '查看 AST 语法树'}</span>
+                    </button>
+                  </div>
+
+                  {/* 展开的语法树 */}
+                  {isExpanded && (
+                    <pre
+                      style={{
+                        margin: 0,
+                        padding: '10px 12px',
+                        background: 'var(--bg-app)',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px solid var(--border-subtle)',
+                        fontSize: '11px',
+                        fontFamily: 'var(--font-mono)',
+                        color: 'var(--text-secondary)',
+                        overflowX: 'auto',
+                      }}
+                    >
+                      {JSON.stringify(rule.assert, null, 2)}
+                    </pre>
+                  )}
                 </div>
-                {rule.message ? <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '6px' }}>{rule.message}</p> : null}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )
       ) : activeTab === 'entityTypes' ? (
@@ -289,7 +489,7 @@ export function SchemaWorkspace({
                   <div key={t.id} className="panel-card" style={{ marginBottom: 0, padding: '14px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '6px' }}>
                       <div>
-                        <strong style={{ fontSize: '14px', color: 'var(--text-primary)' }}>{t.label}</strong>
+                        <strong style={{ fontSize: '14px', color: 'var(--text-primary)' }}>{formatEntityTypeLabel(t)}</strong>
                         <div style={{ fontSize: '11px', color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}>
                           key: {t.typeKey}
                         </div>
@@ -319,7 +519,7 @@ export function SchemaWorkspace({
                                 color: 'var(--text-secondary)',
                               }}
                             >
-                              {f.label || f.key} <span style={{ color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}>[{f.type || f.value_type || 'Text'}]</span>
+                              {f.label || f.key} <span style={{ color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}>[{formatFieldType(f.type || f.value_type || 'Text')}]</span>
                             </span>
                           ))}
                         </div>
@@ -501,7 +701,7 @@ export function SchemaWorkspace({
                         <span style={{ color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}>
                           ({f.key})
                         </span>{' '}
-                        <span style={{ color: 'var(--canon-gold)', fontSize: '11px' }}>[{f.type}]</span>
+                        <span style={{ color: 'var(--canon-gold)', fontSize: '11px' }}>[{formatFieldType(f.type)}]</span>
                         {f.required && (
                           <span style={{ color: 'var(--danger)', marginLeft: '4px' }}>*必填</span>
                         )}
@@ -674,12 +874,39 @@ export function SchemaWorkspace({
         }}
       />
 
-      <Modal isOpen={ruleModalOpen} onClose={() => setRuleModalOpen(false)} title="添加世界规则">
-        <form onSubmit={handleCreateRuleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <input placeholder="规则名称，例如 凡人寿命上限" value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
-          <input placeholder="提示信息（可选）" value={ruleMessage} onChange={(e) => setRuleMessage(e.target.value)} />
-          <textarea rows={8} value={ruleAssert} onChange={(e) => setRuleAssert(e.target.value)} />
-          <Button type="submit" variant="gold" loading={savingRule} disabled={disabled}>保存规则</Button>
+      <Modal
+        isOpen={ruleModalOpen}
+        onClose={() => setRuleModalOpen(false)}
+        title="世界规则与约束配置 (World Rules)"
+        maxWidth="680px"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRuleModalOpen(false)}>取消</Button>
+            <Button
+              variant="gold"
+              onClick={handleCreateRuleSubmit}
+              loading={savingRule}
+              disabled={disabled}
+            >
+              确立并保存世界规则
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={handleCreateRuleSubmit}>
+          <RuleVisualBuilder
+            relationTypes={relationTypes}
+            entityTypes={entityTypes}
+            isExpertMode={ruleIsExpert}
+            onToggleExpertMode={() => setRuleIsExpert(!ruleIsExpert)}
+            rawJson={ruleAssert}
+            onRawJsonChange={(j) => setRuleAssert(j)}
+            onStateChange={(state, _assertObj, jsonStr) => {
+              setRuleName(state.name);
+              setRuleMessage(state.message);
+              setRuleAssert(jsonStr);
+            }}
+          />
         </form>
       </Modal>
     </div>

@@ -183,4 +183,45 @@ describe('NarrativeService - Plotlines & Foreshadowing Tracking', () => {
     expect(audit.issues.some((i) => i.code === 'UNRESOLVED_FORESHADOWING')).toBe(true);
     expect(audit.issues.some((i) => i.code === 'ORPHANED_PAYOFF')).toBe(true);
   });
+
+  it('detects PREMATURE_PAYOFF across different chapters without ticks', async () => {
+    const { service } = createService();
+    const world = await service.createWorld({ name: 'Foreshadowing Chapters World' });
+    let rev = world.revision;
+
+    const work = await service.createWork(world.id, { title: 'Epic' }, rev);
+    rev++;
+    const chapter1 = await service.createChapter(world.id, work.id, { title: 'Chapter 1', orderIndex: 1 }, rev);
+    rev++;
+    const chapter2 = await service.createChapter(world.id, work.id, { title: 'Chapter 2', orderIndex: 2 }, rev);
+    rev++;
+
+    // Setup scene in Chapter 2
+    const setupInCh2 = await service.createScene(world.id, chapter2.id, {
+      title: 'Setup in Ch2',
+      orderIndex: 1,
+      proseText: 'A secret artifact is discovered.',
+    }, rev);
+    rev++;
+
+    // Payoff scene in Chapter 1 (earlier chapter!)
+    const payoffInCh1 = await service.createScene(world.id, chapter1.id, {
+      title: 'Payoff in Ch1',
+      orderIndex: 1,
+      proseText: 'The artifact was already used.',
+    }, rev);
+    rev++;
+
+    await service.createForeshadowing(world.id, {
+      title: 'Secret Artifact',
+      setupSceneId: setupInCh2.id,
+      payoffSceneId: payoffInCh1.id,
+      status: 'resolved',
+    }, rev);
+
+    const audit = await service.auditForeshadowings(world.id);
+    const prematureIssue = audit.issues.find((i) => i.code === 'PREMATURE_PAYOFF');
+    expect(prematureIssue).toBeDefined();
+    expect(prematureIssue?.message).toContain('earlier in narrative sequence');
+  });
 });

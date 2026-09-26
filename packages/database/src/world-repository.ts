@@ -4,6 +4,7 @@ import {
   DEFAULT_BRANCH_ID,
   DEFAULT_BRANCH_NAME,
   DEFAULT_ENTITY_TYPES,
+  DEFAULT_RELATION_TYPES,
   DomainError,
   type Asset,
   type CreateEntityInput,
@@ -44,7 +45,7 @@ import {
   type Foreshadowing,
 } from '@world-codex/domain';
 import type { CalendarDefinition } from '@world-codex/calendar';
-import type { CalendarRecord, CalendarVersionRecord, CanonStatusChange, CanonTarget, CanonTargetKind, ChangeRecord, CreateClaimInput, CreateEventInput, CreateFactInput, CreateRelationInput, IdempotencyClaim, IdempotencyRecord, IdempotencyRepository, ProposalRecord, ProposalRepository, RevisionRecord, SearchResult, TemporalRepository, WorldRepository } from '@world-codex/application';
+import type { CalendarRecord, CalendarVersionRecord, CanonStatusChange, CanonTarget, CanonTargetKind, ChangeRecord, CreateClaimInput, CreateEventInput, CreateFactInput, CreateRelationInput, IdempotencyClaim, IdempotencyRecord, IdempotencyRepository, ListEntitiesOptions, ListEventsOptions, ListFactsOptions, ListRelationsOptions, ProposalRecord, ProposalRepository, RevisionRecord, SearchResult, TemporalRepository, WorldRepository } from '@world-codex/application';
 import { materializeEventEffects, type EventMaterializationUndo } from '@world-codex/application';
 
 type Row = Record<string, unknown>;
@@ -96,6 +97,10 @@ function rangeFromRow(row: Row): { validFromTick?: bigint; validToTick?: bigint 
 
 function temporalRange(from: bigint | undefined, to: bigint | undefined): string {
   return `[${from === undefined ? '' : from.toString()},${to === undefined ? '' : to.toString()})`;
+}
+
+function escapeLike(pattern: string): string {
+  return pattern.replace(/[%_\\]/g, '\\$&');
 }
 
 function jsonStringify(value: unknown): string {
@@ -1310,6 +1315,10 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
         await client.query('INSERT INTO entity_types (id,world_id,type_key,label,schema_json,revision,created_revision,updated_revision,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,1,1,1,$6,$6)', [typeId, input.id, typeKey, label, '{}', input.now]);
         await client.query('INSERT INTO entity_type_versions (id,world_id,entity_type_id,schema_version,schema_json,created_revision,created_at) VALUES ($1,$2,$3,1,$4,1,$5)', [randomUUID(), input.id, typeId, '{}', input.now]);
       }
+      for (const relDef of DEFAULT_RELATION_TYPES) {
+        const relTypeId = randomUUID();
+        await client.query('INSERT INTO relation_types (id, world_id, forward_label, inverse_label, symmetric, source_type_ids, target_type_ids, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)', [relTypeId, input.id, relDef.forwardLabel, relDef.inverseLabel, relDef.symmetric, [], [], input.now]);
+      }
       await client.query(`INSERT INTO timeline_branches (id, world_id, name, description, parent_branch_id, fork_tick, fork_revision, status, created_at, updated_at) VALUES ($1,$2,$3,'Default main branch',NULL,NULL,0,'main',$4,$4) ON CONFLICT (world_id, id) DO NOTHING`, [DEFAULT_BRANCH_ID, input.id, DEFAULT_BRANCH_NAME, input.now]);
       await this.recordRevision(client, input.id, 1n, 'world', input.id, 'create', 'Create world', input.now, {});
       await client.query('COMMIT'); return worldFromRow(result.rows[0] as Row);
@@ -1363,7 +1372,31 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
   }
 
   async getEntity(worldId: string, entityId: string): Promise<Entity | null> { const result = await this.pool.query('SELECT * FROM entities WHERE world_id = $1 AND id = $2', [worldId, entityId]); return result.rowCount ? entityFromRow(result.rows[0] as Row) : null; }
-  async listEntities(worldId: string): Promise<Entity[]> { const result = await this.pool.query('SELECT * FROM entities WHERE world_id = $1 ORDER BY name,id', [worldId]); return result.rows.map((row) => entityFromRow(row as Row)); }
+  async listEntities(worldId: string, options?: ListEntitiesOptions): Promise<Entity[]> {
+    const conditions = ['world_id = $1'];
+    const values: unknown[] = [worldId];
+    if (options?.entityIds && options.entityIds.length > 0) {
+      values.push(options.entityIds);
+      conditions.push(`id = ANY($${values.length}::uuid[])`);
+    } else if (options?.entityIds && options.entityIds.length === 0) {
+      return [];
+    }
+    if (options?.typeId) {
+      values.push(options.typeId);
+      conditions.push(`type_id = $${values.length}`);
+    }
+    let query = `SELECT * FROM entities WHERE ${conditions.join(' AND ')} ORDER BY name,id`;
+    if (options?.limit !== undefined) {
+      values.push(options.limit);
+      query += ` LIMIT $${values.length}`;
+      if (options?.offset !== undefined) {
+        values.push(options.offset);
+        query += ` OFFSET $${values.length}`;
+      }
+    }
+    const result = await this.pool.query(query, values);
+    return result.rows.map((row) => entityFromRow(row as Row));
+  }
   async listSnapshotBaseEntities(worldId: string, asOfRevision?: bigint): Promise<Entity[]> {
     const revision = (asOfRevision ?? (1n << 63n) - 1n).toString();
     const result = await this.pool.query(`
@@ -1386,6 +1419,28 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
       await this.recordEntitySnapshotVersion(client, worldId, entityId, world.revision + 1n);
       const revision = world.revision + 1n; await this.bumpWorld(client, worldId, revision, now); await this.recordRevision(client, worldId, revision, 'entity', entityId, 'update', 'Update entity', now, patch as Record<string, unknown>); await client.query('COMMIT'); return entityFromRow(result.rows[0] as Row);
     } catch (error) { await client.query('ROLLBACK'); if (isPg(error, '23503')) throw new DomainError('NOT_FOUND', 'Parent entity not found in world', { worldId }); throw error; } finally { client.release(); }
+  }
+
+  async deleteEntity(worldId: string, entityId: string, expectedWorldRevision: bigint): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const world = await this.lockWorld(client, worldId);
+      this.assertRevision(world, expectedWorldRevision);
+      const existing = await client.query('SELECT id, canon_status FROM entities WHERE world_id=$1 AND id=$2 FOR UPDATE', [worldId, entityId]);
+      if (!existing.rowCount) throw new DomainError('NOT_FOUND', 'Entity not found', { entityId });
+      const revision = world.revision + 1n;
+      const now = new Date();
+      await client.query('DELETE FROM entities WHERE world_id=$1 AND id=$2', [worldId, entityId]);
+      await this.bumpWorld(client, worldId, revision, now);
+      await this.recordRevision(client, worldId, revision, 'entity', entityId, 'delete', 'Delete entity', now, {});
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async createEntityType(input: CreateEntityTypeInput, expectedWorldRevision: bigint): Promise<EntityType> {
@@ -1492,20 +1547,93 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
     } finally { client.release(); }
   }
 
+  async replaceMapFeatures(inputs: Array<{ id: string; worldId: string; mapId: string; layerId?: string; entityId?: string; kind: MapFeature['kind']; geometry: Record<string, unknown>; properties: Record<string, unknown>; validFromTick?: bigint; validToTick?: bigint; now: Date }>, expectedWorldRevision: bigint): Promise<MapFeature[]> {
+    if (!inputs.length) return [];
+    const { worldId, mapId, now } = inputs[0]!;
+    if (inputs.some((input) => input.worldId !== worldId || input.mapId !== mapId)) throw new DomainError('VALIDATION_ERROR', 'Batch map features must belong to one map');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const world = await this.lockWorld(client, worldId); this.assertRevision(world, expectedWorldRevision);
+      const revision = world.revision + 1n;
+      await client.query('DELETE FROM map_features WHERE world_id=$1 AND map_id=$2', [worldId, mapId]);
+      const created: MapFeature[] = [];
+      for (const input of inputs) {
+        const result = await client.query(`INSERT INTO map_features (id,world_id,branch_id,map_id,layer_id,entity_id,kind,geometry_json,properties_json,valid_range,source_kind,created_revision,revision_from,revision_to,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::int8range,'import',$11,$11,NULL,$12,$12) RETURNING *,valid_range::text AS valid_range_text`, [input.id, worldId, DEFAULT_BRANCH_ID, mapId, input.layerId ?? null, input.entityId ?? null, input.kind, jsonStringify(input.geometry), jsonStringify(input.properties), temporalRange(input.validFromTick, input.validToTick), revision.toString(), now]);
+        created.push(mapFeatureFromRow(result.rows[0] as Row));
+      }
+      await this.bumpWorld(client, worldId, revision, now);
+      await this.recordRevision(client, worldId, revision, 'map_feature_batch', mapId, 'update', 'Replace GeoJSON features', now, { count: created.length });
+      await client.query('COMMIT');
+      return created;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      if (isPg(error, '23503')) throw new DomainError('NOT_FOUND', 'Map, layer, or entity not found', { mapId });
+      if (isPg(error, '23505')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Map feature ID already exists');
+      throw error;
+    } finally { client.release(); }
+  }
+
   async listMapFeatures(worldId: string, mapId: string): Promise<MapFeature[]> { const result = await this.pool.query('SELECT *,valid_range::text AS valid_range_text FROM map_features WHERE world_id=$1 AND map_id=$2 ORDER BY created_at,id', [worldId, mapId]); return result.rows.map((row) => mapFeatureFromRow(row as Row)); }
   async listAllMapFeatures(worldId: string): Promise<MapFeature[]> { const result = await this.pool.query('SELECT *,valid_range::text AS valid_range_text FROM map_features WHERE world_id=$1 ORDER BY map_id,created_at,id', [worldId]); return result.rows.map((row) => mapFeatureFromRow(row as Row)); }
 
+  async deleteMapFeature(worldId: string, mapId: string, featureId: string, expectedWorldRevision: bigint): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const world = await this.lockWorld(client, worldId);
+      this.assertRevision(world, expectedWorldRevision);
+      const existing = await client.query('SELECT id FROM map_features WHERE world_id = $1 AND map_id = $2 AND id = $3 FOR UPDATE', [worldId, mapId, featureId]);
+      if (!existing.rowCount) throw new DomainError('NOT_FOUND', 'Map feature not found', { featureId, mapId });
+      const revision = world.revision + 1n;
+      const now = new Date();
+      await client.query('DELETE FROM map_features WHERE world_id = $1 AND map_id = $2 AND id = $3', [worldId, mapId, featureId]);
+      await this.bumpWorld(client, worldId, revision, now);
+      await this.recordRevision(client, worldId, revision, 'map_feature', featureId, 'delete', 'Delete map feature', now, {});
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteMap(worldId: string, mapId: string, expectedWorldRevision: bigint): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const world = await this.lockWorld(client, worldId);
+      this.assertRevision(world, expectedWorldRevision);
+      await client.query('DELETE FROM map_features WHERE world_id = $1 AND map_id = $2', [worldId, mapId]);
+      await client.query('DELETE FROM map_layers WHERE world_id = $1 AND map_id = $2', [worldId, mapId]);
+      const res = await client.query('DELETE FROM maps WHERE id = $1 AND world_id = $2', [mapId, worldId]);
+      if (!res.rowCount) throw new DomainError('NOT_FOUND', 'Map not found', { mapId });
+      const revision = world.revision + 1n;
+      const now = new Date();
+      await this.bumpWorld(client, worldId, revision, now);
+      await this.recordRevision(client, worldId, revision, 'map', mapId, 'delete', 'Delete map', now, {});
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async search(worldId: string, query: string, limit: number): Promise<SearchResult[]> {
     const safeLimit = Math.max(1, Math.min(limit, 100));
+    const escapedQuery = escapeLike(query);
     const [entities, facts, relations, events, claims, rules, works, scenes] = await Promise.all([
       this.pool.query(`SELECT 'entity' AS kind, id, name AS title, left(document_text,240) AS snippet FROM entities WHERE world_id=$1 AND to_tsvector('simple', coalesce(name,'') || ' ' || coalesce(subtitle,'') || ' ' || coalesce(document_text,'')) @@ plainto_tsquery('simple',$2) ORDER BY updated_at DESC LIMIT $3`, [worldId, query, safeLimit]),
-      this.pool.query(`SELECT 'fact' AS kind, id, predicate_key AS title, left(coalesce(value_json::text,''),240) AS snippet FROM facts WHERE world_id=$1 AND (predicate_key ILIKE '%' || $2 || '%' OR coalesce(value_json::text,'') ILIKE '%' || $2 || '%') ORDER BY created_revision DESC LIMIT $3`, [worldId, query, safeLimit]),
-      this.pool.query(`SELECT 'relation' AS kind, id, relation_type_id::text AS title, left(description,240) AS snippet FROM relations WHERE world_id=$1 AND description ILIKE '%' || $2 || '%' ORDER BY created_revision DESC LIMIT $3`, [worldId, query, safeLimit]),
+      this.pool.query(`SELECT 'fact' AS kind, id, predicate_key AS title, left(coalesce(value_json::text,''),240) AS snippet FROM facts WHERE world_id=$1 AND (predicate_key ILIKE '%' || $2 || '%' OR coalesce(value_json::text,'') ILIKE '%' || $2 || '%') ORDER BY created_revision DESC LIMIT $3`, [worldId, escapedQuery, safeLimit]),
+      this.pool.query(`SELECT 'relation' AS kind, id, relation_type_id::text AS title, left(description,240) AS snippet FROM relations WHERE world_id=$1 AND description ILIKE '%' || $2 || '%' ORDER BY created_revision DESC LIMIT $3`, [worldId, escapedQuery, safeLimit]),
       this.pool.query(`SELECT 'event' AS kind, id, name AS title, left(description,240) AS snippet FROM events WHERE world_id=$1 AND to_tsvector('simple', coalesce(name,'') || ' ' || coalesce(description,'')) @@ plainto_tsquery('simple',$2) ORDER BY start_tick DESC LIMIT $3`, [worldId, query, safeLimit]),
-      this.pool.query(`SELECT 'claim' AS kind, id, predicate_key AS title, left(coalesce(value::text,''),240) AS snippet FROM claims WHERE world_id=$1 AND (predicate_key ILIKE '%' || $2 || '%' OR coalesce(value::text,'') ILIKE '%' || $2 || '%') ORDER BY created_revision DESC LIMIT $3`, [worldId, query, safeLimit]),
-      this.pool.query(`SELECT 'rule' AS kind, id, name AS title, left(coalesce(description,''),240) AS snippet FROM validation_rules WHERE world_id=$1 AND (name ILIKE '%' || $2 || '%' OR coalesce(description,'') ILIKE '%' || $2 || '%') ORDER BY created_at DESC LIMIT $3`, [worldId, query, safeLimit]),
-      this.pool.query(`SELECT 'work' AS kind, id, title, left(coalesce(description,''),240) AS snippet FROM works WHERE world_id=$1 AND (title ILIKE '%' || $2 || '%' OR coalesce(description,'') ILIKE '%' || $2 || '%') ORDER BY updated_at DESC LIMIT $3`, [worldId, query, safeLimit]),
-      this.pool.query(`SELECT 'scene' AS kind, id, title, left(coalesce(prose_text,''),240) AS snippet FROM scenes WHERE world_id=$1 AND (title ILIKE '%' || $2 || '%' OR coalesce(prose_text,'') ILIKE '%' || $2 || '%') ORDER BY updated_at DESC LIMIT $3`, [worldId, query, safeLimit]),
+      this.pool.query(`SELECT 'claim' AS kind, id, predicate_key AS title, left(coalesce(value::text,''),240) AS snippet FROM claims WHERE world_id=$1 AND (predicate_key ILIKE '%' || $2 || '%' OR coalesce(value::text,'') ILIKE '%' || $2 || '%') ORDER BY created_revision DESC LIMIT $3`, [worldId, escapedQuery, safeLimit]),
+      this.pool.query(`SELECT 'rule' AS kind, id, name AS title, left(coalesce(description,''),240) AS snippet FROM validation_rules WHERE world_id=$1 AND (name ILIKE '%' || $2 || '%' OR coalesce(description,'') ILIKE '%' || $2 || '%') ORDER BY created_at DESC LIMIT $3`, [worldId, escapedQuery, safeLimit]),
+      this.pool.query(`SELECT 'work' AS kind, id, title, left(coalesce(description,''),240) AS snippet FROM works WHERE world_id=$1 AND (title ILIKE '%' || $2 || '%' OR coalesce(description,'') ILIKE '%' || $2 || '%') ORDER BY updated_at DESC LIMIT $3`, [worldId, escapedQuery, safeLimit]),
+      this.pool.query(`SELECT 'scene' AS kind, id, title, left(coalesce(prose_text,''),240) AS snippet FROM scenes WHERE world_id=$1 AND (title ILIKE '%' || $2 || '%' OR coalesce(prose_text,'') ILIKE '%' || $2 || '%') ORDER BY updated_at DESC LIMIT $3`, [worldId, escapedQuery, safeLimit]),
     ]);
     return [...entities.rows, ...facts.rows, ...relations.rows, ...events.rows, ...claims.rows, ...rules.rows, ...works.rows, ...scenes.rows].slice(0, safeLimit).map((row) => ({ kind: row.kind as SearchResult['kind'], id: String(row.id), title: String(row.title), snippet: String(row.snippet ?? '') }));
   }
@@ -1520,7 +1648,43 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
     } catch (error) { await client.query('ROLLBACK'); if (isPg(error, '23503')) throw new DomainError('NOT_FOUND', 'Fact subject, target, or world not found', { subjectEntityId: input.subjectEntityId, objectEntityId: input.objectEntityId }); if (isPg(error, '23505')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Fact ID already exists', { factId: input.id }); throw error; } finally { client.release(); }
   }
 
-  async listFacts(worldId: string): Promise<Fact[]> { const result = await this.pool.query('SELECT *, valid_range::text AS valid_range_text FROM facts WHERE world_id = $1 ORDER BY created_revision,id', [worldId]); return result.rows.map((row) => factFromRow(row as Row)); }
+  async listFacts(worldId: string, options?: ListFactsOptions): Promise<Fact[]> {
+    const conditions = ['world_id = $1'];
+    const values: unknown[] = [worldId];
+
+    if (options?.canonStatus && options.canonStatus !== 'all') {
+      if (options.canonStatus === 'canon') {
+        conditions.push(`canon_status IN ('canon', 'pending')`);
+      } else {
+        values.push(options.canonStatus);
+        conditions.push(`canon_status = $${values.length}`);
+      }
+    }
+
+    if (options?.subjectEntityId) {
+      values.push(options.subjectEntityId);
+      conditions.push(`subject_entity_id = $${values.length}`);
+    }
+
+    if (options?.fromTick !== undefined || options?.toTick !== undefined) {
+      const fromStr = options.fromTick !== undefined ? options.fromTick.toString() : '';
+      const toStr = options.toTick !== undefined ? options.toTick.toString() : '';
+      values.push(`[${fromStr},${toStr})`);
+      conditions.push(`valid_range && $${values.length}::int8range`);
+    }
+
+    let query = `SELECT *, valid_range::text AS valid_range_text FROM facts WHERE ${conditions.join(' AND ')} ORDER BY created_revision,id`;
+    if (options?.limit !== undefined) {
+      values.push(options.limit);
+      query += ` LIMIT $${values.length}`;
+      if (options?.offset !== undefined) {
+        values.push(options.offset);
+        query += ` OFFSET $${values.length}`;
+      }
+    }
+    const result = await this.pool.query(query, values);
+    return result.rows.map((row) => factFromRow(row as Row));
+  }
 
   async createRelationType(input: CreateEntityTypeInput & { forwardLabel: string; inverseLabel: string; symmetric: boolean; sourceTypeIds: string[]; targetTypeIds: string[] }, expectedWorldRevision: bigint): Promise<RelationType> {
     const client = await this.pool.connect();
@@ -1543,7 +1707,46 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
     } catch (error) { await client.query('ROLLBACK'); if (isPg(error, '23503')) throw new DomainError('NOT_FOUND', 'Relation endpoint or type not found', { sourceEntityId: input.sourceEntityId, targetEntityId: input.targetEntityId, relationTypeId: input.relationTypeId }); if (isPg(error, '23505')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Relation ID already exists', { relationId: input.id }); if (isPg(error, '23514')) throw new DomainError('VALIDATION_ERROR', 'Relation cannot target itself or has invalid range'); throw error; } finally { client.release(); }
   }
 
-  async listRelations(worldId: string): Promise<Relation[]> { const result = await this.pool.query('SELECT *, valid_range::text AS valid_range_text FROM relations WHERE world_id = $1 ORDER BY created_revision,id', [worldId]); return result.rows.map((row) => relationFromRow(row as Row)); }
+  async listRelations(worldId: string, options?: ListRelationsOptions): Promise<Relation[]> {
+    const conditions = ['world_id = $1'];
+    const values: unknown[] = [worldId];
+
+    if (options?.canonStatus && options.canonStatus !== 'all') {
+      if (options.canonStatus === 'canon') {
+        conditions.push(`canon_status IN ('canon', 'pending')`);
+      } else {
+        values.push(options.canonStatus);
+        conditions.push(`canon_status = $${values.length}`);
+      }
+    }
+
+    if (options?.entityId) {
+      values.push(options.entityId);
+      conditions.push(`(source_entity_id = $${values.length} OR target_entity_id = $${values.length})`);
+    }
+
+    if (options?.atTick !== undefined) {
+      values.push(options.atTick.toString());
+      conditions.push(`valid_range @> $${values.length}::bigint`);
+    } else if (options?.fromTick !== undefined || options?.toTick !== undefined) {
+      const fromStr = options.fromTick !== undefined ? options.fromTick.toString() : '';
+      const toStr = options.toTick !== undefined ? options.toTick.toString() : '';
+      values.push(`[${fromStr},${toStr})`);
+      conditions.push(`valid_range && $${values.length}::int8range`);
+    }
+
+    let query = `SELECT *, valid_range::text AS valid_range_text FROM relations WHERE ${conditions.join(' AND ')} ORDER BY created_revision,id`;
+    if (options?.limit !== undefined) {
+      values.push(options.limit);
+      query += ` LIMIT $${values.length}`;
+      if (options?.offset !== undefined) {
+        values.push(options.offset);
+        query += ` OFFSET $${values.length}`;
+      }
+    }
+    const result = await this.pool.query(query, values);
+    return result.rows.map((row) => relationFromRow(row as Row));
+  }
 
   async createEvent(input: CreateEventInput, expectedWorldRevision: bigint): Promise<WorldEvent> {
     const client = await this.pool.connect();
@@ -1570,18 +1773,102 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
     } catch (error) { await client.query('ROLLBACK'); if (isPg(error, '23503')) throw new DomainError('NOT_FOUND', 'Event participant, location, or linked event not found', { worldId: input.worldId }); if (isPg(error, '23505')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Event or effect ID already exists', { eventId: input.id }); if (isPg(error, '23514')) throw new DomainError('VALIDATION_ERROR', 'Event violates temporal constraints'); throw error; } finally { client.release(); }
   }
 
-  async listEvents(worldId: string): Promise<WorldEvent[]> {
-    const events = await this.pool.query('SELECT * FROM events WHERE world_id = $1 ORDER BY start_tick,id', [worldId]); const result: WorldEvent[] = [];
-    for (const event of events.rows as Row[]) {
-      const [participants, locations, effects, links] = await Promise.all([
-        this.pool.query('SELECT entity_id,role FROM event_participants WHERE world_id=$1 AND event_id=$2 ORDER BY entity_id,role', [worldId, event.id]),
-        this.pool.query('SELECT entity_id FROM event_locations WHERE world_id=$1 AND event_id=$2 ORDER BY entity_id', [worldId, event.id]),
-        this.pool.query('SELECT * FROM event_effects WHERE world_id=$1 AND event_id=$2 ORDER BY sequence,id', [worldId, event.id]),
-        this.pool.query('SELECT * FROM event_links WHERE world_id=$1 AND event_id=$2 ORDER BY link_kind,linked_event_id', [worldId, event.id]),
-      ]);
-      result.push(eventFromRows(event, participants.rows as Row[], locations.rows as Row[], effects.rows as Row[], links.rows as Row[]));
+  async listEvents(worldId: string, options?: ListEventsOptions): Promise<WorldEvent[]> {
+    const conditions = ['world_id = $1'];
+    const values: unknown[] = [worldId];
+
+    if (options?.canonStatus && options.canonStatus !== 'all') {
+      if (options.canonStatus === 'canon') {
+        conditions.push(`canon_status IN ('canon', 'pending')`);
+      } else {
+        values.push(options.canonStatus);
+        conditions.push(`canon_status = $${values.length}`);
+      }
     }
-    return result;
+
+    if (options?.toTick !== undefined) {
+      values.push(options.toTick.toString());
+      conditions.push(`start_tick < $${values.length}`);
+    }
+
+    if (options?.fromTick !== undefined) {
+      values.push(options.fromTick.toString());
+      conditions.push(`(end_tick IS NULL OR end_tick >= $${values.length})`);
+    }
+
+    if (options?.participantEntityId) {
+      values.push(options.participantEntityId);
+      conditions.push(`id IN (SELECT event_id FROM event_participants WHERE world_id = $1 AND entity_id = $${values.length})`);
+    }
+
+    let query = `SELECT * FROM events WHERE ${conditions.join(' AND ')} ORDER BY start_tick,id`;
+    if (options?.limit !== undefined) {
+      values.push(options.limit);
+      query += ` LIMIT $${values.length}`;
+      if (options?.offset !== undefined) {
+        values.push(options.offset);
+        query += ` OFFSET $${values.length}`;
+      }
+    }
+
+    const events = await this.pool.query(query, values);
+    if (!events.rows.length) return [];
+
+    const eventIds = (events.rows as Row[]).map((row) => row.id);
+    const [allParticipants, allLocations, allEffects, allLinks] = await Promise.all([
+      this.pool.query('SELECT event_id,entity_id,role FROM event_participants WHERE world_id=$1 AND event_id=ANY($2::uuid[]) ORDER BY entity_id,role', [worldId, eventIds]),
+      this.pool.query('SELECT event_id,entity_id FROM event_locations WHERE world_id=$1 AND event_id=ANY($2::uuid[]) ORDER BY entity_id', [worldId, eventIds]),
+      this.pool.query('SELECT * FROM event_effects WHERE world_id=$1 AND event_id=ANY($2::uuid[]) ORDER BY sequence,id', [worldId, eventIds]),
+      this.pool.query('SELECT * FROM event_links WHERE world_id=$1 AND event_id=ANY($2::uuid[]) ORDER BY link_kind,linked_event_id', [worldId, eventIds]),
+    ]);
+
+    const participantsByEvent = new Map<string, Row[]>();
+    for (const row of allParticipants.rows as (Row & { event_id: string })[]) {
+      let list = participantsByEvent.get(row.event_id);
+      if (!list) { list = []; participantsByEvent.set(row.event_id, list); }
+      list.push(row);
+    }
+    const locationsByEvent = new Map<string, Row[]>();
+    for (const row of allLocations.rows as (Row & { event_id: string })[]) {
+      let list = locationsByEvent.get(row.event_id);
+      if (!list) { list = []; locationsByEvent.set(row.event_id, list); }
+      list.push(row);
+    }
+    const effectsByEvent = new Map<string, Row[]>();
+    for (const row of allEffects.rows as (Row & { event_id: string })[]) {
+      let list = effectsByEvent.get(row.event_id);
+      if (!list) { list = []; effectsByEvent.set(row.event_id, list); }
+      list.push(row);
+    }
+    const linksByEvent = new Map<string, Row[]>();
+    for (const row of allLinks.rows as (Row & { event_id: string })[]) {
+      let list = linksByEvent.get(row.event_id);
+      if (!list) { list = []; linksByEvent.set(row.event_id, list); }
+      list.push(row);
+    }
+
+    return (events.rows as Row[]).map((event) => {
+      const eventId = String(event.id);
+      return eventFromRows(
+        event,
+        participantsByEvent.get(eventId) ?? [],
+        locationsByEvent.get(eventId) ?? [],
+        effectsByEvent.get(eventId) ?? [],
+        linksByEvent.get(eventId) ?? []
+      );
+    });
+  }
+
+  async getEvent(worldId: string, eventId: string): Promise<WorldEvent | null> {
+    const eventResult = await this.pool.query('SELECT * FROM events WHERE world_id=$1 AND id=$2', [worldId, eventId]);
+    if (!eventResult.rowCount) return null;
+    const [participants, locations, effects, links] = await Promise.all([
+      this.pool.query('SELECT entity_id,role FROM event_participants WHERE world_id=$1 AND event_id=$2 ORDER BY entity_id,role', [worldId, eventId]),
+      this.pool.query('SELECT entity_id FROM event_locations WHERE world_id=$1 AND event_id=$2 ORDER BY entity_id', [worldId, eventId]),
+      this.pool.query('SELECT * FROM event_effects WHERE world_id=$1 AND event_id=$2 ORDER BY sequence,id', [worldId, eventId]),
+      this.pool.query('SELECT * FROM event_links WHERE world_id=$1 AND event_id=$2 ORDER BY link_kind,linked_event_id', [worldId, eventId]),
+    ]);
+    return eventFromRows(eventResult.rows[0] as Row, participants.rows as Row[], locations.rows as Row[], effects.rows as Row[], links.rows as Row[]);
   }
 
   async createClaim(input: CreateClaimInput, expectedWorldRevision: bigint): Promise<Claim> {
@@ -1661,7 +1948,7 @@ export class PostgresWorldRepository implements WorldRepository, TemporalReposit
     if (kind === 'fact') { const result = await this.pool.query('SELECT *, valid_range::text AS valid_range_text FROM facts WHERE world_id=$1 AND id=$2', [worldId, id]); return result.rowCount ? factFromRow(result.rows[0] as Row) : null; }
     if (kind === 'relation') { const result = await this.pool.query('SELECT *, valid_range::text AS valid_range_text FROM relations WHERE world_id=$1 AND id=$2', [worldId, id]); return result.rowCount ? relationFromRow(result.rows[0] as Row) : null; }
     if (kind === 'claim') return this.getClaim(worldId, id);
-    const events = await this.listEvents(worldId); return events.find((event) => event.id === id) ?? null;
+    return this.getEvent(worldId, id);
   }
 
   async updateCanonStatus(worldId: string, kind: CanonTargetKind, id: string, status: import('@world-codex/domain').CanonStatus, expectedWorldRevision: bigint, reason: string, now: Date): Promise<CanonTarget> {

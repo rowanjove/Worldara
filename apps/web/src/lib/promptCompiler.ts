@@ -142,7 +142,7 @@ export function buildRelationPrompt(params: {
   const { world, sourceEntity, targetEntity, relationTypes, userPrompt } = params;
 
   return `你是一个世界观剧情与网状关系推演专家。
-当前正在为世界「${world.name}」构建实体间的羁绊与因果纽带。
+当前正在为世界「${world.name}」构建实体间的关联与逻辑关系。
 
 【来源实体】
 ${sourceEntity.name} (${sourceEntity.subtitle || '无头衔'})
@@ -206,7 +206,7 @@ export function buildSchemaFieldPrompt(params: {
 }): string {
   const { world, conceptName, userPrompt } = params;
 
-  return `你是一个世界观数据库建模与 Schema 本体论专家。
+  return `你是一个世界观数据库建模与数据架构设计专家。
 正在为世界「${world.name}」（${world.genre}）设计名为「${conceptName}」的实体类型数据规范。
 
 【要求】
@@ -240,14 +240,21 @@ export function buildMapFeaturePrompt(params: {
   mapWidth: number;
   mapHeight: number;
   entities: Entity[];
+  existingElements?: Array<{ id: string; type: string; name?: string; x?: number; y?: number }> | undefined;
+  spatialContext?: string | undefined;
   userPrompt?: string | undefined;
 }): string {
-  const { world, mapName, mapWidth, mapHeight, entities, userPrompt } = params;
+  const { world, mapName, mapWidth, mapHeight, entities, existingElements, spatialContext, userPrompt } = params;
+
+  const elementsSummary = existingElements && existingElements.length > 0
+    ? existingElements.slice(0, 15).map(el => `${el.name || el.type} (位于: ${Math.round(el.x || 0)}, ${Math.round(el.y || 0)})`).join('、')
+    : '暂无已标注要素';
 
   return `你是一个史诗世界地理与版图测绘推演专家。
 当前世界「${world.name}」（${world.genre}），正在为地图「${mapName}」（画布尺寸: ${mapWidth}x${mapHeight} 像素）构想一处重要的地理标志、遗迹、城邦或领地多边形边界。
 世界已知部分实体：${entities.slice(0, 15).map((e) => `${e.name} (id: ${e.id})`).join('、') || '暂无'}。
-
+地图现有主要要素分布：${elementsSummary}。
+${spatialContext ? `【已知空间上下文】\n${spatialContext}\n` : ''}
 【作者指示】
 ${userPrompt || '构想一处具有深厚历史沉淀或关键地缘政治价值的地理地标或领地区域。'}
 
@@ -256,11 +263,18 @@ ${userPrompt || '构想一处具有深厚历史沉淀或关键地缘政治价值
 \`\`\`json
 {
   "kind": "marker",
-  "name": "地标名称",
+  "name": "地标或领地名称",
   "entityId": "",
+  "color": "#3b82f6",
   "x": ${Math.round(mapWidth / 2)},
   "y": ${Math.round(mapHeight / 2)},
   "polygonCoords": "100,100;300,120;350,280;120,250;100,100",
+  "metadata": {
+    "climate": "温带海洋性",
+    "dangerLevel": 2,
+    "biome": "林地森林",
+    "population": 15000
+  },
   "description": "地理地貌、气候、防务或传奇故事描述"
 }
 \`\`\``;

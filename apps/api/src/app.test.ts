@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { CanonApplicationService, InMemoryWorldRepository, TemporalApplicationService, WorldApplicationService } from '@world-codex/application';
 import { createApp } from './app';
 import { bundleToZip, parseBundle } from '@world-codex/portable';
@@ -441,6 +444,28 @@ describe('API walking skeleton', () => {
     expect(importedFeatures.json().data).toHaveLength(1);
     expect(importedFeatures.json().data[0].layerId).not.toBe(layer.id);
     expect(importedFeatures.json().data[0].layerId).toBe(importedLayers.json().data.find((item: { name: string }) => item.name === 'Overlay').id);
+    await app.close();
+  });
+
+  it('deletes map and cascades layers and features', async () => {
+    const app = setup();
+    const world = (await app.inject({ method: 'POST', url: '/api/v1/worlds', payload: { name: 'Delete Map World' } })).json().data;
+    const map = (await app.inject({ method: 'POST', url: `/api/v1/worlds/${world.id}/maps`, headers: { 'if-match': '1' }, payload: { name: 'To Delete', width: 100, height: 100 } })).json().data;
+    const layer = (await app.inject({ method: 'POST', url: `/api/v1/worlds/${world.id}/maps/${map.id}/layers`, headers: { 'if-match': '2' }, payload: { name: 'Overlay', kind: 'overlay' } })).json().data;
+    await app.inject({ method: 'POST', url: `/api/v1/worlds/${world.id}/maps/${map.id}/features`, headers: { 'if-match': '3' }, payload: { layerId: layer.id, kind: 'marker', geometry: { type: 'Point', coordinates: [3, 4] } } });
+    
+    // Deleting with stale revision fails with 409
+    const staleDelete = await app.inject({ method: 'DELETE', url: `/api/v1/worlds/${world.id}/maps/${map.id}`, headers: { 'if-match': '2' } });
+    expect(staleDelete.statusCode).toBe(409);
+
+    // Deleting with correct revision succeeds with 204
+    const res = await app.inject({ method: 'DELETE', url: `/api/v1/worlds/${world.id}/maps/${map.id}`, headers: { 'if-match': '4' } });
+    expect(res.statusCode).toBe(204);
+
+    const maps = (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}/maps` })).json().data;
+    expect(maps).toHaveLength(0);
+    const layers = (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}/maps/${map.id}/layers` })).json().data;
+    expect(layers).toHaveLength(0);
     await app.close();
   });
 
@@ -2245,5 +2270,173 @@ describe('API walking skeleton', () => {
     const branches = (await app.inject({ method: 'GET', url: `/api/v1/worlds/${copyId}/branches` })).json().data as Array<{ name: string }>;
     expect(branches.some((branch) => branch.name === 'what-if')).toBe(true);
     await app.close();
+  });
+
+  it('persists and replays 204 No Content responses with idempotency key', async () => {
+    const repo = new InMemoryWorldRepository();
+    const app = setupWithRepository(repo);
+    const world = (await app.inject({ method: 'POST', url: '/api/v1/worlds', payload: { name: 'Idempotency Test World' } })).json().data;
+    const getRev = async () => (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}` })).json().data.revision as string;
+    const rule = (await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.id}/rules`,
+      headers: { 'if-match': await getRev() },
+      payload: { name: 'rule-to-delete', severity: 'warning', target: 'entity', assert: { field: 'name', exists: true }, message: 'must have name' },
+    })).json().data;
+
+    const deleteKey = 'idemp-delete-rule-1';
+    const firstDelete = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/worlds/${world.id}/rules/${rule.id}`,
+      headers: { 'idempotency-key': deleteKey, 'if-match': await getRev() },
+    });
+    expect(firstDelete.statusCode).toBe(204);
+
+    // Replay exact same delete with same idempotency key
+    const replayDelete = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/worlds/${world.id}/rules/${rule.id}`,
+      headers: { 'idempotency-key': deleteKey },
+    });
+    expect(replayDelete.statusCode).toBe(204);
+    await app.close();
+  });
+
+  it('supports deleting map features and managing checkpoints with rollback', async () => {
+    const repo = new InMemoryWorldRepository();
+    const app = setupWithRepository(repo);
+    const world = (await app.inject({ method: 'POST', url: '/api/v1/worlds', payload: { name: 'Atlas Realm' } })).json().data;
+    const getRev = async () => (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}` })).json().data.revision as string;
+
+    const map = (await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.id}/maps`,
+      headers: { 'if-match': await getRev() },
+      payload: { name: 'Main Map', width: 1200, height: 800 },
+    })).json().data;
+
+    const feature = (await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.id}/maps/${map.id}/features`,
+      headers: { 'if-match': await getRev() },
+      payload: { kind: 'marker', geometry: { type: 'Point', coordinates: [300, 400] }, properties: { label: 'Castle' } },
+    })).json().data;
+
+    const featureListBefore = (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}/maps/${map.id}/features` })).json().data;
+    expect(featureListBefore).toHaveLength(1);
+
+    const cpRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.id}/checkpoints`,
+      payload: { label: 'Before Castle Demolition', description: 'Saved before deleting Castle' },
+    });
+    expect(cpRes.statusCode).toBe(201);
+    const cp = cpRes.json().data;
+    expect(cp.label).toBe('Before Castle Demolition');
+    expect(cp.stats.features).toBe(1);
+
+    const listCp = await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}/checkpoints` });
+    expect(listCp.statusCode).toBe(200);
+    expect(listCp.json().data).toHaveLength(1);
+
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/worlds/${world.id}/maps/${map.id}/features/${feature.id}`,
+      headers: { 'if-match': await getRev() },
+    });
+    expect(delRes.statusCode).toBe(204);
+
+    const featureListAfter = (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}/maps/${map.id}/features` })).json().data;
+    expect(featureListAfter).toHaveLength(0);
+
+    const restoreRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.id}/checkpoints/${cp.id}/restore`,
+    });
+    expect(restoreRes.statusCode).toBe(201);
+    expect(restoreRes.json().data.counts.mapFeatures).toBe(1);
+
+    await app.close();
+  });
+
+  it('restores checkpoint image assets along with world data', async () => {
+    const repo = new InMemoryWorldRepository();
+    const app = setupWithRepository(repo);
+    const world = (await app.inject({ method: 'POST', url: '/api/v1/worlds', payload: { name: 'Checkpoint Asset World' } })).json().data;
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const uploaded = await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.id}/assets`,
+      headers: { 'if-match': world.revision, 'content-type': 'application/octet-stream', 'x-asset-media-type': 'image/png' },
+      payload: png,
+    });
+    expect(uploaded.statusCode).toBe(201);
+
+    const checkpoint = await app.inject({ method: 'POST', url: `/api/v1/worlds/${world.id}/checkpoints`, payload: { label: 'With image' } });
+    expect(checkpoint.statusCode).toBe(201);
+    const restored = await app.inject({ method: 'POST', url: `/api/v1/worlds/${world.id}/checkpoints/${checkpoint.json().data.id}/restore` });
+    expect(restored.statusCode).toBe(201);
+
+    const restoredWorld = restored.json().data.world;
+    const restoredAsset = (await app.inject({ method: 'GET', url: `/api/v1/worlds/${restoredWorld.id}/assets` })).json().data[0];
+    const downloaded = await app.inject({ method: 'GET', url: `/api/v1/worlds/${restoredWorld.id}/assets/${restoredAsset.id}` });
+    expect(downloaded.statusCode).toBe(200);
+    expect(Buffer.from(downloaded.rawPayload).equals(png)).toBe(true);
+    await app.close();
+  });
+
+  it('persists checkpoints to disk and reloads them across app restarts', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-checkpoints-'));
+    try {
+      const repo = new InMemoryWorldRepository();
+      const createTestApp = () => {
+        const service = new WorldApplicationService(repo, { next: () => crypto.randomUUID() }, { now: () => new Date('2026-09-07T00:00:00.000Z') });
+        const clock = { now: () => new Date('2026-09-07T00:00:00.000Z') };
+        return createApp(
+          service,
+          new TemporalApplicationService(repo, { next: () => crypto.randomUUID() }, clock),
+          new CanonApplicationService(repo, clock, async () => []),
+          undefined,
+          repo,
+          undefined,
+          undefined,
+          repo,
+          undefined,
+          tmpDir,
+        );
+      };
+
+      const app1 = createTestApp();
+      const world = (await app1.inject({ method: 'POST', url: '/api/v1/worlds', payload: { name: 'Persistence Realm' } })).json().data;
+      const cpRes = await app1.inject({
+        method: 'POST',
+        url: `/api/v1/worlds/${world.id}/checkpoints`,
+        payload: { label: 'Checkpoint 1', description: 'Disk persistence test' },
+      });
+      expect(cpRes.statusCode).toBe(201);
+      const cp = cpRes.json().data;
+      await app1.close();
+
+      // App 2 simulates server restart with clean in-memory state
+      const app2 = createTestApp();
+      const listRes = await app2.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}/checkpoints` });
+      expect(listRes.statusCode).toBe(200);
+      expect(listRes.json().data).toHaveLength(1);
+      expect(listRes.json().data[0].id).toBe(cp.id);
+      expect(listRes.json().data[0].label).toBe('Checkpoint 1');
+
+      // Deleting checkpoint cleans it up from disk
+      const delRes = await app2.inject({ method: 'DELETE', url: `/api/v1/worlds/${world.id}/checkpoints/${cp.id}` });
+      expect(delRes.statusCode).toBe(204);
+
+      // App 3 verifies it is gone from disk as well
+      const app3 = createTestApp();
+      const listRes3 = await app3.inject({ method: 'GET', url: `/api/v1/worlds/${world.id}/checkpoints` });
+      expect(listRes3.json().data).toHaveLength(0);
+      await app2.close();
+      await app3.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

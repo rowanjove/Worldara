@@ -44,9 +44,42 @@ describe('TemporalApplicationService.getNeighborhood', () => {
     expect(atTen.entities.map((item) => item.id)).toEqual(['a', 'd']);
     expect(atTen.relations.map((item) => item.id)).toEqual(['future-canon']);
   });
+
+  it('returns only root entity and empty relations when depth is 0', async () => {
+    const entities = ['a', 'b'].map(entity);
+    const relations = [relation('active-canon', 'a', 'b', 'canon', 0n, 10n)];
+    const repository = {
+      getWorld: async (id: string) => (id === world.id ? world : null),
+      getEntity: async (_wId: string, eId: string) => entities.find((e) => e.id === eId) ?? null,
+      listEntities: async () => entities,
+      listRelations: async () => relations,
+    } as unknown as TemporalRepository;
+    const service = new TemporalApplicationService(repository, { next: () => 'generated-id' }, { now: () => now });
+
+    const atZero = await service.getNeighborhood(world.id, 'a', 0, 0n);
+    expect(atZero.entities.map((item) => item.id)).toEqual(['a']);
+    expect(atZero.relations).toEqual([]);
+  });
 });
 
 describe('TemporalApplicationService.getTimeline', () => {
+  it('passes down range and status options to repository in getTimeline', async () => {
+    let capturedFactsOptions: any;
+    let capturedRelationsOptions: any;
+    let capturedEventsOptions: any;
+    const repository = {
+      getWorld: async (id: string) => (id === world.id ? world : null),
+      listFacts: async (_wId: string, opts?: any) => { capturedFactsOptions = opts; return []; },
+      listRelations: async (_wId: string, opts?: any) => { capturedRelationsOptions = opts; return []; },
+      listEvents: async (_wId: string, opts?: any) => { capturedEventsOptions = opts; return []; },
+    } as unknown as TemporalRepository;
+    const service = new TemporalApplicationService(repository, { next: () => 'generated-id' }, { now: () => now });
+
+    await service.getTimeline(world.id, 10n, 50n, { canonStatus: 'canon' });
+    expect(capturedFactsOptions).toEqual({ fromTick: 10n, toTick: 50n, canonStatus: 'canon' });
+    expect(capturedRelationsOptions).toEqual({ fromTick: 10n, toTick: 50n, canonStatus: 'canon' });
+    expect(capturedEventsOptions).toEqual({ fromTick: 10n, toTick: 50n, canonStatus: 'canon' });
+  });
   it('filters out retconned and draft records by default, and includes them when option is all', async () => {
     const facts = [
       { id: 'f-canon', worldId: world.id, subjectEntityId: 'a', predicateKey: 'status', objectKind: 'scalar' as const, value: 'active', canonStatus: 'canon' as const, validFromTick: 0n, validToTick: 10n, sourceKind: 'manual' as const },

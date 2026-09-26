@@ -6,6 +6,7 @@ import { AiAssistantModal } from '../common/AiAssistantModal';
 import { IconQuill } from '../ui/Icons';
 import { buildEntityPrompt } from '../../lib/promptCompiler';
 import { extractEntityFieldsFromJson } from '../../lib/jsonExtractor';
+import { formatEntityTypeLabel } from '../../lib/entityTypes';
 
 interface CreateEntityModalProps {
   isOpen: boolean;
@@ -233,7 +234,7 @@ export function CreateEntityModal({
           <select value={typeId} onChange={(e) => setTypeId(e.target.value)}>
             {entityTypes.map((t) => (
               <option key={t.id} value={t.id}>
-                {t.label} ({t.typeKey}) · v{t.schemaVersion}
+                {formatEntityTypeLabel(t)} · v{t.schemaVersion}
               </option>
             ))}
           </select>

@@ -33,4 +33,13 @@ describe('wiki links', () => {
     expect(collectEntityText(source)).toContain('阿伦进入黑塔。');
     expect(collectEntityText(source)).toContain('again');
   });
+
+  it('handles mixed CJK and Latin case-insensitively in mention matching', () => {
+    const hero = entity('hero', '阿克琉斯 A');
+    const text = '传说中的阿克琉斯 a出现战场。';
+    const mentions = findUnlinkedMentions(text, [hero]);
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0]?.entityId).toBe('hero');
+  });
 });
+

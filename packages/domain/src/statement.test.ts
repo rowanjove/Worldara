@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_BRANCH_ID, type Fact } from './types';
 import { factToStatement, factsTemporallyConflict, isStatementVisible } from './statement';
 import { classifyEntityField, temporalIdentityField } from './entity-fields';
-import { applySchemaMigrations } from './schema-migration';
+import { applyDocumentMigrations, applySchemaMigrations } from './schema-migration';
 
 const baseFact = (overrides: Partial<Fact>): Fact => ({
   id: 'f1',
@@ -56,4 +56,30 @@ describe('schema migrations', () => {
       [{ op: 'RenameField', from: 'title', to: 'office' }],
     )).toThrow(/already exists/);
   });
+
+  it('migrates entity document content matching operations', () => {
+    const doc = { title: 'Captain', rank: 'senior' };
+    const migrated = applyDocumentMigrations(doc, [
+      { op: 'RenameField', from: 'title', to: 'role' },
+      { op: 'SetDefault', field: 'division', value: 'Fleet' },
+      { op: 'MapEnum', field: 'rank', mapping: { senior: 'commander' } },
+    ]);
+    expect(migrated).toEqual({ role: 'Captain', rank: 'commander', division: 'Fleet' });
+  });
+
+  it('rejects prototype pollution attempts via forbidden keys', () => {
+    expect(() => applySchemaMigrations(
+      { fields: [{ key: 'title', label: 'Title', type: 'Text' }] },
+      [{ op: 'RenameField', from: 'title', to: '__proto__' }],
+    )).toThrow(/forbidden/);
+
+    const doc = { title: 'Captain' };
+    const safeDoc = applyDocumentMigrations(doc, [
+      { op: 'RenameField', from: 'title', to: '__proto__' },
+      { op: 'SetDefault', field: '__proto__', value: { polluted: true } },
+    ]);
+    expect(safeDoc).toEqual({ title: 'Captain' });
+    expect(({} as any).polluted).toBeUndefined();
+  });
 });
+

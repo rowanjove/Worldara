@@ -134,6 +134,9 @@ export function rewriteEntityStrings<T extends { documentText: string; document:
 
 function mentionPattern(name: string): RegExp {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (/[\u4e00-\u9fff]/.test(name)) return new RegExp(escaped, 'g');
-  return new RegExp(`\\b${escaped}\\b`, 'gi');
+  if (/[\u4e00-\u9fff]/.test(name)) return new RegExp(escaped, 'gi');
+  const prefix = /^\w/.test(name) ? '\\b' : '';
+  const suffix = /\w$/.test(name) ? '\\b' : '';
+  return new RegExp(`${prefix}${escaped}${suffix}`, 'gi');
 }
+

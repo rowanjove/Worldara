@@ -4,7 +4,7 @@ const token = process.env.WORLD_CODEX_MCP_TOKEN;
 const allowProposalCreate = process.env.WORLD_CODEX_MCP_ALLOW_PROPOSALS === 'true';
 const scopedWorldIds = new Set((process.env.WORLD_CODEX_MCP_WORLD_IDS ?? '').split(',').map((value) => value.trim()).filter(Boolean));
 
-const tools = [
+export const tools = [
   { name: 'world_list', description: 'List worlds visible to the configured API identity.', inputSchema: { type: 'object', properties: {} } },
   { name: 'world_get', description: 'Read one explicitly selected world and its current revision.', inputSchema: { type: 'object', required: ['worldId'], properties: { worldId: { type: 'string' } } } },
   { name: 'world_search', description: 'Search entities and facts in one explicitly selected world.', inputSchema: { type: 'object', required: ['worldId', 'q'], properties: { worldId: { type: 'string' }, q: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 100 } } } },
@@ -22,6 +22,10 @@ const tools = [
   { name: 'scene_get', description: 'Read one narrative scene from an explicitly selected world.', inputSchema: { type: 'object', required: ['worldId', 'sceneId'], properties: { worldId: { type: 'string' }, sceneId: { type: 'string' } } } },
   { name: 'scene_snapshot', description: 'Read a Canon snapshot reconstructed at the exact time and context of a scene.', inputSchema: { type: 'object', required: ['worldId', 'sceneId'], properties: { worldId: { type: 'string' }, sceneId: { type: 'string' } } } },
   { name: 'continuity_review', description: 'Run deterministic continuity review on a scene to detect dead character appearance, unborn characters, location conflicts, and premature knowledge.', inputSchema: { type: 'object', required: ['worldId', 'sceneId'], properties: { worldId: { type: 'string' }, sceneId: { type: 'string' } } } },
+  { name: 'map_spatial_overview', description: 'Read spatial overview of a world map including layers, features, regions, landmarks, routes, and statistics.', inputSchema: { type: 'object', required: ['worldId', 'mapId'], properties: { worldId: { type: 'string' }, mapId: { type: 'string' } } } },
+  { name: 'map_nearby_locations', description: 'Query spatial locations and elements near a coordinate (x, y) within a search radius.', inputSchema: { type: 'object', required: ['worldId', 'mapId', 'x', 'y'], properties: { worldId: { type: 'string' }, mapId: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, radius: { type: 'number', description: 'Search radius in pixels. Default 300.' }, limit: { type: 'integer', description: 'Max results. Default 20.' } } } },
+  { name: 'map_hex_distance', description: 'Calculate axial and cube distance between two hex grid coordinates (q1, r1) and (q2, r2).', inputSchema: { type: 'object', required: ['q1', 'r1', 'q2', 'r2'], properties: { q1: { type: 'number' }, r1: { type: 'number' }, q2: { type: 'number' }, r2: { type: 'number' } } } },
+  { name: 'map_region_containment', description: 'Query which regions or territories contain a specific (x, y) coordinate on a world map using ray-casting point-in-polygon containment.', inputSchema: { type: 'object', required: ['worldId', 'mapId', 'x', 'y'], properties: { worldId: { type: 'string' }, mapId: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' } } } },
 ];
 
 const MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -72,7 +76,40 @@ async function readApiJson(response: Response): Promise<unknown> {
   return body;
 }
 
+export function calculateHexDistance(q1: number, r1: number, q2: number, r2: number): number {
+  const s1 = -q1 - r1;
+  const s2 = -q2 - r2;
+  return Math.max(Math.abs(q1 - q2), Math.abs(r1 - r2), Math.abs(s1 - s2));
+}
+
+export function isPointInPolygon(x: number, y: number, ring: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i]![0]!;
+    const yi = ring[i]![1]!;
+    const xj = ring[j]![0]!;
+    const yj = ring[j]![1]!;
+    const intersect = ((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
 async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+  if (name === 'map_hex_distance') {
+    const q1 = typeof args.q1 === 'number' ? args.q1 : Number(args.q1) || 0;
+    const r1 = typeof args.r1 === 'number' ? args.r1 : Number(args.r1) || 0;
+    const q2 = typeof args.q2 === 'number' ? args.q2 : Number(args.q2) || 0;
+    const r2 = typeof args.r2 === 'number' ? args.r2 : Number(args.r2) || 0;
+    const distance = calculateHexDistance(q1, r1, q2, r2);
+    return {
+      from: { q: q1, r: r1, s: -q1 - r1 },
+      to: { q: q2, r: r2, s: -q2 - r2 },
+      distance,
+      steps: distance,
+    };
+  }
+
   const worldId = typeof args.worldId === 'string' ? args.worldId : '';
   const headers: Record<string, string> = { accept: 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
@@ -198,6 +235,188 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
     if (!sceneId) throw new Error('sceneId is required');
     const response = await fetchApi(`${apiBase}/api/v1/worlds/${encodeURIComponent(worldId)}/scenes/${encodeURIComponent(sceneId)}/continuity-review`, { method: 'POST', headers });
     return await readApiJson(response);
+  }
+  if (name === 'map_spatial_overview') {
+    const mapId = typeof args.mapId === 'string' ? args.mapId : '';
+    if (!mapId) throw new Error('mapId is required');
+
+    const [mapsRes, layersRes, featuresRes] = await Promise.all([
+      fetchApi(`${apiBase}/api/v1/worlds/${encodeURIComponent(worldId)}/maps`, { headers }),
+      fetchApi(`${apiBase}/api/v1/worlds/${encodeURIComponent(worldId)}/maps/${encodeURIComponent(mapId)}/layers`, { headers }),
+      fetchApi(`${apiBase}/api/v1/worlds/${encodeURIComponent(worldId)}/maps/${encodeURIComponent(mapId)}/features?pageSize=1000`, { headers }),
+    ]);
+
+    const mapsBody = (await readApiJson(mapsRes)) as { data?: Array<{ id: string; name: string; width: number; height: number }> };
+    const mapInfo = mapsBody.data?.find(m => m.id === mapId);
+    const layersBody = (await readApiJson(layersRes)) as { data?: Array<{ id: string; name: string; kind: string }> };
+    const featuresBody = (await readApiJson(featuresRes)) as {
+      data?: Array<{
+        id: string;
+        kind: string;
+        entityId?: string;
+        geometry: { type: string; coordinates: unknown };
+        properties?: Record<string, unknown>;
+      }>;
+    };
+
+    const features = featuresBody.data || [];
+    const regions = features.filter(f => f.kind === 'polygon').map(f => {
+      const props = f.properties || {};
+      return {
+        id: f.id,
+        name: (props.name as string) || (props.label as string) || '未命名区域',
+        category: (props.category as string) || 'custom',
+        ...(f.entityId ? { entityId: f.entityId } : {}),
+        metadata: props.metadata,
+      };
+    });
+
+    const landmarks = features.filter(f => f.kind === 'marker' || f.geometry.type === 'Point').map(f => {
+      const props = f.properties || {};
+      const coords = Array.isArray(f.geometry.coordinates) ? f.geometry.coordinates : [0, 0];
+      return {
+        id: f.id,
+        label: (props.label as string) || (props.name as string) || '地标',
+        x: coords[0],
+        y: coords[1],
+        ...(f.entityId ? { entityId: f.entityId } : {}),
+        metadata: props.metadata,
+      };
+    });
+
+    const routes = features.filter(f => f.kind === 'polyline' || f.geometry.type === 'LineString').map(f => {
+      const props = f.properties || {};
+      const coords = Array.isArray(f.geometry.coordinates) ? f.geometry.coordinates : [];
+      return {
+        id: f.id,
+        name: (props.name as string) || (props.label as string) || '路线',
+        waypointCount: coords.length,
+      };
+    });
+
+    return {
+      map: mapInfo || { id: mapId, name: '未知地图' },
+      layers: layersBody.data || [],
+      statistics: {
+        totalFeatures: features.length,
+        regionCount: regions.length,
+        landmarkCount: landmarks.length,
+        routeCount: routes.length,
+        boundEntitiesCount: features.filter(f => Boolean(f.entityId)).length,
+      },
+      regions,
+      landmarks: landmarks.slice(0, 50),
+      routes,
+    };
+  }
+  if (name === 'map_nearby_locations') {
+    const mapId = typeof args.mapId === 'string' ? args.mapId : '';
+    if (!mapId) throw new Error('mapId is required');
+    const x = typeof args.x === 'number' ? args.x : Number(args.x) || 0;
+    const y = typeof args.y === 'number' ? args.y : Number(args.y) || 0;
+    const radius = typeof args.radius === 'number' ? args.radius : 300;
+    const limit = typeof args.limit === 'number' ? args.limit : 20;
+
+    const response = await fetchApi(`${apiBase}/api/v1/worlds/${encodeURIComponent(worldId)}/maps/${encodeURIComponent(mapId)}/features?limit=1000`, { headers });
+    const body = (await readApiJson(response)) as {
+      data?: Array<{
+        id: string;
+        kind: string;
+        entityId?: string;
+        geometry: { type: string; coordinates: unknown };
+        properties?: Record<string, unknown>;
+      }>;
+    };
+    const features = body.data || [];
+
+    const nearby: Array<{ id: string; kind: string; name: string; x: number; y: number; distance: number; entityId?: string }> = [];
+
+    for (const f of features) {
+      let fx = 0;
+      let fy = 0;
+
+      if (f.geometry.type === 'Point' && Array.isArray(f.geometry.coordinates)) {
+        fx = Number(f.geometry.coordinates[0]) || 0;
+        fy = Number(f.geometry.coordinates[1]) || 0;
+      } else if (f.geometry.type === 'Polygon' && Array.isArray(f.geometry.coordinates)) {
+        const ring = (f.geometry.coordinates[0] as Array<[number, number]>) || [];
+        if (ring.length > 0) {
+          fx = ring.reduce((sum, p) => sum + (p[0] || 0), 0) / ring.length;
+          fy = ring.reduce((sum, p) => sum + (p[1] || 0), 0) / ring.length;
+        }
+      } else if (f.geometry.type === 'LineString' && Array.isArray(f.geometry.coordinates)) {
+        const pts = (f.geometry.coordinates as Array<[number, number]>) || [];
+        if (pts.length > 0) {
+          fx = pts.reduce((sum, p) => sum + (p[0] || 0), 0) / pts.length;
+          fy = pts.reduce((sum, p) => sum + (p[1] || 0), 0) / pts.length;
+        }
+      }
+
+      const dist = Math.hypot(fx - x, fy - y);
+      if (dist <= radius) {
+        const props = f.properties || {};
+        nearby.push({
+          id: f.id,
+          kind: f.kind,
+          name: (props.label as string) || (props.name as string) || f.kind,
+          x: Math.round(fx),
+          y: Math.round(fy),
+          distance: Math.round(dist * 10) / 10,
+          ...(f.entityId ? { entityId: f.entityId } : {}),
+        });
+      }
+    }
+
+    nearby.sort((a, b) => a.distance - b.distance);
+
+    return {
+      origin: { x, y },
+      radius,
+      count: nearby.length,
+      locations: nearby.slice(0, limit),
+    };
+  }
+  if (name === 'map_region_containment') {
+    const mapId = typeof args.mapId === 'string' ? args.mapId : '';
+    if (!mapId) throw new Error('mapId is required');
+    const x = typeof args.x === 'number' ? args.x : Number(args.x) || 0;
+    const y = typeof args.y === 'number' ? args.y : Number(args.y) || 0;
+
+    const response = await fetchApi(`${apiBase}/api/v1/worlds/${encodeURIComponent(worldId)}/maps/${encodeURIComponent(mapId)}/features?limit=1000`, { headers });
+    const body = (await readApiJson(response)) as {
+      data?: Array<{
+        id: string;
+        kind: string;
+        entityId?: string;
+        geometry: { type: string; coordinates: unknown };
+        properties?: Record<string, unknown>;
+      }>;
+    };
+    const features = body.data || [];
+
+    const containingRegions: Array<{ id: string; name: string; category: string; entityId?: string; properties?: Record<string, unknown> }> = [];
+
+    for (const f of features) {
+      if (f.geometry.type === 'Polygon' && Array.isArray(f.geometry.coordinates)) {
+        const ring = (f.geometry.coordinates[0] as Array<[number, number]>) || [];
+        if (ring.length >= 3 && isPointInPolygon(x, y, ring)) {
+          const props = f.properties || {};
+          containingRegions.push({
+            id: f.id,
+            name: (props.name as string) || (props.label as string) || '未命名区域',
+            category: (props.category as string) || 'custom',
+            ...(f.entityId ? { entityId: f.entityId } : {}),
+            properties: props,
+          });
+        }
+      }
+    }
+
+    return {
+      point: { x, y },
+      containedInRegions: containingRegions,
+      isContained: containingRegions.length > 0,
+    };
   }
   throw new Error(`Unknown tool: ${name}`);
 }

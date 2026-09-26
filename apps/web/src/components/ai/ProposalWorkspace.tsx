@@ -512,7 +512,7 @@ export function ProposalWorkspace({
                       padding: '8px 10px',
                       borderRadius: 'var(--radius-sm)',
                       fontSize: '11px',
-                      color: '#cbd5e1',
+                      color: 'var(--text-secondary)',
                       overflowX: 'auto',
                       border: '1px solid var(--border-subtle)',
                       lineHeight: '1.4',

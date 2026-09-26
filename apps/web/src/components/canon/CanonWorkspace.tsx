@@ -12,6 +12,22 @@ interface CanonWorkspaceProps {
   disabled?: boolean | undefined;
 }
 
+const CANON_STATUS_LABELS: Record<'pending' | 'draft' | 'canon' | 'retconned' | 'all', string> = {
+  pending: '待审 · Pending',
+  draft: '草稿 · Draft',
+  canon: '正典 · Canon',
+  retconned: '废弃 · Retconned',
+  all: '全部 · All',
+};
+
+const CANON_BADGE_LABELS: Record<CanonStatus, string> = {
+  draft: '草稿 / Draft',
+  pending: '待审 / Pending',
+  canon: '正典 / Canon',
+  retconned: '废弃 / Retconned',
+  archived: '归档 / Archived',
+};
+
 export function CanonWorkspace({
   issues,
   entities,
@@ -184,9 +200,9 @@ export function CanonWorkspace({
                 key={st}
                 className={`btn btn-sm ${selectedStatusTab === st ? 'btn-secondary' : 'btn-ghost'}`}
                 onClick={() => setSelectedStatusTab(st)}
-                style={{ textTransform: 'capitalize', fontSize: '11px', padding: '2px 8px' }}
+                style={{ fontSize: '11px', padding: '2px 8px' }}
               >
-                {st} ({st === 'all' ? entities.length : entities.filter((e) => e.canonStatus === st).length})
+                {CANON_STATUS_LABELS[st]} ({st === 'all' ? entities.length : entities.filter((e) => e.canonStatus === st).length})
               </button>
             ))}
           </div>
@@ -215,7 +231,7 @@ export function CanonWorkspace({
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <strong style={{ fontSize: '13px', color: 'var(--text-primary)' }}>{ent.name}</strong>
-                    <Badge variant={ent.canonStatus} size="sm">{ent.canonStatus}</Badge>
+                    <Badge variant={ent.canonStatus} size="sm">{CANON_BADGE_LABELS[ent.canonStatus] || ent.canonStatus}</Badge>
                   </div>
                   {ent.subtitle && (
                     <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginTop: '2px' }}>

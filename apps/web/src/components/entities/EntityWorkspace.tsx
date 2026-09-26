@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import type { Entity, EntityType, Relation, RelationType, WorldEvent, CanonStatus, World } from '../../lib/types';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { CreateEntityModal } from './CreateEntityModal';
 import { EntityDetailDrawer } from './EntityDetailDrawer';
 import { IconBook, IconPlus } from '../ui/Icons';
+import { formatEntityTypeLabel } from '../../lib/entityTypes';
 
 interface EntityWorkspaceProps {
   world?: World | undefined;
@@ -16,8 +17,12 @@ interface EntityWorkspaceProps {
   onCreateEntity: (data: { typeId: string; name: string; subtitle: string; document: Record<string, unknown> }) => Promise<void>;
   onChangeCanonStatus: (entityId: string, status: CanonStatus) => Promise<void>;
   onUpdateEntityDocument?: ((entityId: string, doc: Record<string, unknown>) => Promise<void>) | undefined;
+  onUpdateEntity?: ((entityId: string, patch: { name?: string; subtitle?: string; tags?: string[]; document?: Record<string, unknown> }) => Promise<void>) | undefined;
+  onDeleteEntity?: ((entityId: string) => Promise<void>) | undefined;
   onRefresh?: (() => Promise<void>) | undefined;
   disabled?: boolean | undefined;
+  selectedEntityId?: string | null | undefined;
+  onSelectEntity?: ((entityId: string | null) => void) | undefined;
 }
 
 export function EntityWorkspace({
@@ -30,8 +35,12 @@ export function EntityWorkspace({
   onCreateEntity,
   onChangeCanonStatus,
   onUpdateEntityDocument,
+  onUpdateEntity,
+  onDeleteEntity,
   onRefresh,
   disabled,
+  selectedEntityId,
+  onSelectEntity,
 }: EntityWorkspaceProps) {
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('all');
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<string>('all');
@@ -39,6 +48,15 @@ export function EntityWorkspace({
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
   const [activeEntity, setActiveEntity] = useState<Entity | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (selectedEntityId) {
+      const target = entities.find((e) => e.id === selectedEntityId);
+      if (target) {
+        setActiveEntity(target);
+      }
+    }
+  }, [selectedEntityId, entities]);
 
   // 过滤计算
   const filteredEntities = entities.filter((ent) => {
@@ -96,14 +114,14 @@ export function EntityWorkspace({
           <select
             value={selectedTypeFilter}
             onChange={(e) => setSelectedTypeFilter(e.target.value)}
-            style={{ width: '160px', fontSize: '12px', padding: '5px 8px' }}
+            style={{ width: '190px', fontSize: '12px', padding: '5px 8px' }}
           >
             <option value="all">所有类型 ({entities.length})</option>
             {entityTypes.map((t) => {
               const count = entities.filter((e) => e.typeId === t.id).length;
               return (
                 <option key={t.id} value={t.id}>
-                  {t.label} ({count})
+                  {formatEntityTypeLabel(t)} ({count})
                 </option>
               );
             })}
@@ -190,7 +208,9 @@ export function EntityWorkspace({
                     color: 'var(--text-tertiary)',
                   }}
                 >
-                  <span>{entType?.label || '通用类型'}</span>
+                  <span style={{ color: 'var(--accent)', fontWeight: 500 }}>
+                    {formatEntityTypeLabel(entType)}
+                  </span>
                   <span>{relCount > 0 ? `${relCount} 处关联` : '独立'}</span>
                 </div>
               </div>
@@ -229,8 +249,8 @@ export function EntityWorkspace({
                     <td style={{ padding: '8px 14px', color: 'var(--text-secondary)' }}>
                       {ent.subtitle || '-'}
                     </td>
-                    <td style={{ padding: '8px 14px', color: 'var(--text-tertiary)' }}>
-                      {entType?.label || ent.typeId}
+                    <td style={{ padding: '8px 14px' }}>
+                      <Badge variant="neutral" size="sm">{formatEntityTypeLabel(entType || ent.typeId)}</Badge>
                     </td>
                     <td style={{ padding: '8px 14px' }}>
                       <Badge variant={ent.canonStatus} size="sm">{ent.canonStatus}</Badge>
@@ -250,7 +270,10 @@ export function EntityWorkspace({
       <EntityDetailDrawer
         world={world}
         entity={activeEntity}
-        onClose={() => setActiveEntity(null)}
+        onClose={() => {
+          setActiveEntity(null);
+          if (onSelectEntity) onSelectEntity(null);
+        }}
         entityType={entityTypes.find((t) => t.id === activeEntity?.typeId)}
         allEntities={entities}
         relations={relations}
@@ -258,6 +281,8 @@ export function EntityWorkspace({
         events={events}
         onChangeCanonStatus={onChangeCanonStatus}
         onSaveDocument={onUpdateEntityDocument}
+        onSaveEntity={onUpdateEntity}
+        onDeleteEntity={onDeleteEntity}
         onRefresh={onRefresh}
         disabled={disabled}
       />

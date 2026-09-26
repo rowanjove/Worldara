@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_BRANCH_ID, DEFAULT_BRANCH_NAME, DEFAULT_ENTITY_TYPES, DomainError, type Asset, type Chapter, type Claim, type CreateChapterInput, type CreateEntityInput, type CreateEntityTypeInput, type CreateForeshadowingInput, type CreatePlotlineInput, type CreateSceneInput, type CreateValidationRuleInput, type CreateWorkInput, type CreateWorldInput, type Entity, type EntityType, type EntityTypeVersion, type Fact, type Foreshadowing, type MapFeature, type MapLayer, type Plotline, type Relation, type RelationType, type Scene, type TimelineBranch, type TimelineBranchStatus, type UpdateChapterInput, type UpdateForeshadowingInput, type UpdatePlotlineInput, type UpdateSceneInput, type UpdateValidationRuleInput, type UpdateWorkInput, type ValidationRule, type Work, type World, type WorldEvent, type WorldMap } from '@world-codex/domain';
+import { DEFAULT_BRANCH_ID, DEFAULT_BRANCH_NAME, DEFAULT_ENTITY_TYPES, DEFAULT_RELATION_TYPES, DomainError, type Asset, type Chapter, type Claim, type CreateChapterInput, type CreateEntityInput, type CreateEntityTypeInput, type CreateForeshadowingInput, type CreatePlotlineInput, type CreateSceneInput, type CreateValidationRuleInput, type CreateWorkInput, type CreateWorldInput, type Entity, type EntityType, type EntityTypeVersion, type Fact, type Foreshadowing, type MapFeature, type MapLayer, type Plotline, type Relation, type RelationType, type Scene, type TimelineBranch, type TimelineBranchStatus, type UpdateChapterInput, type UpdateForeshadowingInput, type UpdatePlotlineInput, type UpdateSceneInput, type UpdateValidationRuleInput, type UpdateWorkInput, type ValidationRule, type Work, type World, type WorldEvent, type WorldMap } from '@world-codex/domain';
 import type { CalendarDefinition } from '@world-codex/calendar';
 import type { CalendarRecord, CalendarVersionRecord, CanonRepository, CanonStatusChange, CanonTarget, CanonTargetKind, ChangeRecord, IdempotencyClaim, IdempotencyRecord, IdempotencyRepository, RevisionRecord, SearchResult, WorldRepository } from './ports';
 import type { ProposalRecord, ProposalRepository } from './proposal-ports';
-import type { CreateClaimInput, CreateEventInput, CreateFactInput, CreateRelationInput, TemporalRepository } from './temporal-ports';
+import type { CreateClaimInput, CreateEventInput, CreateFactInput, CreateRelationInput, ListEntitiesOptions, ListEventsOptions, ListFactsOptions, ListRelationsOptions, TemporalRepository } from './temporal-ports';
 import { materializeEventEffects, type EventMaterializationUndo } from './event-effects';
 
 export class InMemoryWorldRepository implements WorldRepository, TemporalRepository, CanonRepository, IdempotencyRepository, ProposalRepository {
@@ -60,6 +60,19 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
       this.entityTypes.set(type.id, type);
       const version: EntityTypeVersion = { id: randomUUID(), worldId: world.id, entityTypeId: type.id, schemaVersion: 1, schema: {}, createdRevision: world.revision, createdAt: input.now };
       this.entityTypeVersions.set(version.id, version);
+    }
+    for (const relDef of DEFAULT_RELATION_TYPES) {
+      const relTypeId = randomUUID();
+      const relType: RelationType = {
+        id: relTypeId,
+        worldId: world.id,
+        forwardLabel: relDef.forwardLabel,
+        inverseLabel: relDef.inverseLabel,
+        symmetric: relDef.symmetric,
+        sourceTypeIds: [],
+        targetTypeIds: [],
+      };
+      this.relationTypes.set(relTypeId, relType);
     }
     return world;
   }
@@ -769,7 +782,33 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
     this.worlds.set(worldId, { ...world, revision, updatedAt: now }); this.recordRevision(worldId, revision, 'Update entity'); return updated;
   }
 
-  async listEntities(worldId: string): Promise<Entity[]> { return [...this.entities.values()].filter((entity) => entity.worldId === worldId); }
+  async deleteEntity(worldId: string, entityId: string, expectedWorldRevision: bigint): Promise<void> {
+    const world = this.worlds.get(worldId); if (!world) throw new DomainError('NOT_FOUND', 'World not found', { worldId });
+    if (world.revision !== expectedWorldRevision) throw new DomainError('REVISION_CONFLICT', 'World revision does not match', { expected: expectedWorldRevision.toString(), actual: world.revision.toString() });
+    this.assertWritable(world);
+    const current = this.entities.get(entityId); if (!current || current.worldId !== worldId) throw new DomainError('NOT_FOUND', 'Entity not found', { entityId });
+    const revision = world.revision + 1n;
+    const now = new Date();
+    this.entities.delete(entityId);
+    this.snapshotBaseEntities.delete(entityId);
+    this.snapshotBaseEntityHistory.delete(entityId);
+    this.worlds.set(worldId, { ...world, revision, updatedAt: now });
+    this.recordRevision(worldId, revision, 'Delete entity');
+  }
+
+  async listEntities(worldId: string, options?: ListEntitiesOptions): Promise<Entity[]> {
+    let list = [...this.entities.values()].filter((entity) => entity.worldId === worldId);
+    if (options?.entityIds) {
+      const set = new Set(options.entityIds);
+      list = list.filter((e) => set.has(e.id));
+    }
+    if (options?.typeId) {
+      list = list.filter((e) => e.typeId === options.typeId);
+    }
+    if (options?.offset) list = list.slice(options.offset);
+    if (options?.limit !== undefined) list = list.slice(0, options.limit);
+    return list;
+  }
   async listSnapshotBaseEntities(worldId: string, asOfRevision?: bigint): Promise<Entity[]> {
     const result: Entity[] = [];
     for (const [id, current] of this.snapshotBaseEntities) {
@@ -861,7 +900,27 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
     return fact;
   }
 
-  async listFacts(worldId: string): Promise<Fact[]> { return [...this.facts.values()].filter((fact) => fact.worldId === worldId); }
+  async listFacts(worldId: string, options?: ListFactsOptions): Promise<Fact[]> {
+    let list = [...this.facts.values()].filter((fact) => fact.worldId === worldId);
+    if (options?.canonStatus && options.canonStatus !== 'all') {
+      if (options.canonStatus === 'canon') {
+        list = list.filter((f) => f.canonStatus === 'canon' || f.canonStatus === 'pending');
+      } else {
+        list = list.filter((f) => f.canonStatus === options.canonStatus);
+      }
+    }
+    if (options?.subjectEntityId) {
+      list = list.filter((f) => f.subjectEntityId === options.subjectEntityId);
+    }
+    if (options?.fromTick !== undefined || options?.toTick !== undefined) {
+      const from = options.fromTick;
+      const to = options.toTick;
+      list = list.filter((f) => (from === undefined || f.validToTick === undefined || f.validToTick > from) && (to === undefined || f.validFromTick === undefined || f.validFromTick < to));
+    }
+    if (options?.offset) list = list.slice(options.offset);
+    if (options?.limit !== undefined) list = list.slice(0, options.limit);
+    return list;
+  }
 
   async createRelationType(input: CreateEntityTypeInput & { forwardLabel: string; inverseLabel: string; symmetric: boolean; sourceTypeIds: string[]; targetTypeIds: string[] }, expectedWorldRevision: bigint): Promise<RelationType> {
     const world = this.worlds.get(input.worldId);
@@ -892,7 +951,30 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
     return relation;
   }
 
-  async listRelations(worldId: string): Promise<Relation[]> { return [...this.relations.values()].filter((relation) => relation.worldId === worldId); }
+  async listRelations(worldId: string, options?: ListRelationsOptions): Promise<Relation[]> {
+    let list = [...this.relations.values()].filter((relation) => relation.worldId === worldId);
+    if (options?.canonStatus && options.canonStatus !== 'all') {
+      if (options.canonStatus === 'canon') {
+        list = list.filter((r) => r.canonStatus === 'canon' || r.canonStatus === 'pending');
+      } else {
+        list = list.filter((r) => r.canonStatus === options.canonStatus);
+      }
+    }
+    if (options?.entityId) {
+      list = list.filter((r) => r.sourceEntityId === options.entityId || r.targetEntityId === options.entityId);
+    }
+    if (options?.atTick !== undefined) {
+      const at = options.atTick;
+      list = list.filter((r) => (r.validFromTick === undefined || at >= r.validFromTick) && (r.validToTick === undefined || at < r.validToTick));
+    } else if (options?.fromTick !== undefined || options?.toTick !== undefined) {
+      const from = options.fromTick;
+      const to = options.toTick;
+      list = list.filter((r) => (from === undefined || r.validToTick === undefined || r.validToTick > from) && (to === undefined || r.validFromTick === undefined || r.validFromTick < to));
+    }
+    if (options?.offset) list = list.slice(options.offset);
+    if (options?.limit !== undefined) list = list.slice(0, options.limit);
+    return list;
+  }
 
   async createEvent(input: CreateEventInput, expectedWorldRevision: bigint): Promise<WorldEvent> {
     const world = this.worlds.get(input.worldId);
@@ -919,7 +1001,33 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
     return event;
   }
 
-  async listEvents(worldId: string): Promise<WorldEvent[]> { return [...this.events.values()].filter((event) => event.worldId === worldId); }
+  async getEvent(worldId: string, eventId: string): Promise<WorldEvent | null> {
+    const event = this.events.get(eventId);
+    if (!event || event.worldId !== worldId) return null;
+    return event;
+  }
+
+  async listEvents(worldId: string, options?: ListEventsOptions): Promise<WorldEvent[]> {
+    let list = [...this.events.values()].filter((event) => event.worldId === worldId);
+    if (options?.canonStatus && options.canonStatus !== 'all') {
+      if (options.canonStatus === 'canon') {
+        list = list.filter((e) => e.canonStatus === 'canon' || e.canonStatus === 'pending');
+      } else {
+        list = list.filter((e) => e.canonStatus === options.canonStatus);
+      }
+    }
+    if (options?.participantEntityId) {
+      list = list.filter((e) => e.participantIds.includes(options.participantEntityId!));
+    }
+    if (options?.fromTick !== undefined || options?.toTick !== undefined) {
+      const from = options.fromTick;
+      const to = options.toTick;
+      list = list.filter((e) => (to === undefined || e.startTick < to) && (from === undefined || e.endTick === undefined || e.endTick >= from));
+    }
+    if (options?.offset) list = list.slice(options.offset);
+    if (options?.limit !== undefined) list = list.slice(0, options.limit);
+    return list;
+  }
 
   async createClaim(input: CreateClaimInput, expectedWorldRevision: bigint): Promise<Claim> {
     const world = this.worlds.get(input.worldId);
@@ -1036,8 +1144,62 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
     return created;
   }
 
+  async replaceMapFeatures(inputs: Array<{ id: string; worldId: string; mapId: string; layerId?: string; entityId?: string; kind: MapFeature['kind']; geometry: Record<string, unknown>; properties: Record<string, unknown>; validFromTick?: bigint; validToTick?: bigint; now: Date }>, expectedWorldRevision: bigint): Promise<MapFeature[]> {
+    if (!inputs.length) return [];
+    const { worldId, mapId, now } = inputs[0]!;
+    if (inputs.some((input) => input.worldId !== worldId || input.mapId !== mapId)) throw new DomainError('VALIDATION_ERROR', 'Batch map features must belong to one map');
+    const world = this.worlds.get(worldId);
+    if (!world || this.maps.get(mapId)?.worldId !== worldId) throw new DomainError('NOT_FOUND', 'Map not found', { mapId });
+    if (world.revision !== expectedWorldRevision) throw new DomainError('REVISION_CONFLICT', 'World revision does not match', { expected: expectedWorldRevision.toString(), actual: world.revision.toString() });
+    this.assertWritable(world);
+    for (const input of inputs) {
+      if (input.layerId && this.mapLayers.get(input.layerId)?.mapId !== mapId) throw new DomainError('NOT_FOUND', 'Map layer not found', { layerId: input.layerId });
+      if (input.entityId && !(await this.getEntity(worldId, input.entityId))) throw new DomainError('NOT_FOUND', 'Map entity not found', { entityId: input.entityId });
+      if (input.validFromTick !== undefined && input.validToTick !== undefined && input.validFromTick >= input.validToTick) throw new DomainError('VALIDATION_ERROR', 'Map feature range must be non-empty');
+    }
+    // Delete existing features for this map
+    for (const [id, feat] of [...this.mapFeatures.entries()]) {
+      if (feat.worldId === worldId && feat.mapId === mapId) {
+        this.mapFeatures.delete(id);
+      }
+    }
+    const revision = world.revision + 1n;
+    const created = inputs.map((input): MapFeature => ({ ...input, branchId: DEFAULT_BRANCH_ID, revisionFrom: revision, revisionTo: null, sourceKind: 'import', createdRevision: revision, createdAt: now, updatedAt: now }));
+    for (const feature of created) this.mapFeatures.set(feature.id, feature);
+    this.bumpWorld(world, revision, { objectType: 'map_feature_batch', objectId: mapId, operation: 'update', patch: { count: created.length } });
+    return created;
+  }
+
   async listMapFeatures(worldId: string, mapId: string): Promise<MapFeature[]> { return [...this.mapFeatures.values()].filter((feature) => feature.worldId === worldId && feature.mapId === mapId); }
   async listAllMapFeatures(worldId: string): Promise<MapFeature[]> { return [...this.mapFeatures.values()].filter((feature) => feature.worldId === worldId); }
+  async deleteMapFeature(worldId: string, mapId: string, featureId: string, expectedWorldRevision: bigint): Promise<void> {
+    const world = this.worlds.get(worldId);
+    if (!world) throw new DomainError('NOT_FOUND', 'World not found', { worldId });
+    if (world.revision !== expectedWorldRevision) throw new DomainError('REVISION_CONFLICT', 'World revision does not match', { expected: expectedWorldRevision.toString(), actual: world.revision.toString() });
+    this.assertWritable(world);
+    const feature = this.mapFeatures.get(featureId);
+    if (!feature || feature.worldId !== worldId || feature.mapId !== mapId) throw new DomainError('NOT_FOUND', 'Map feature not found', { featureId, mapId });
+    this.mapFeatures.delete(featureId);
+    this.bumpWorld(world, world.revision + 1n, { objectType: 'map_feature', objectId: featureId, operation: 'delete' });
+  }
+
+  async deleteMap(worldId: string, mapId: string, expectedWorldRevision: bigint): Promise<void> {
+    const world = this.worlds.get(worldId);
+    if (!world) throw new DomainError('NOT_FOUND', 'World not found', { worldId });
+    if (world.revision !== expectedWorldRevision) throw new DomainError('REVISION_CONFLICT', 'World revision does not match', { expected: expectedWorldRevision.toString(), actual: world.revision.toString() });
+    this.assertWritable(world);
+    const map = this.maps.get(mapId);
+    if (!map || map.worldId !== worldId) throw new DomainError('NOT_FOUND', 'Map not found', { mapId });
+
+    for (const [id, f] of this.mapFeatures.entries()) {
+      if (f.mapId === mapId) this.mapFeatures.delete(id);
+    }
+    for (const [id, l] of this.mapLayers.entries()) {
+      if (l.mapId === mapId) this.mapLayers.delete(id);
+    }
+    this.maps.delete(mapId);
+    this.bumpWorld(world, world.revision + 1n, { objectType: 'map', objectId: mapId, operation: 'delete' });
+  }
 
   async getCanonTarget(worldId: string, kind: CanonTargetKind, id: string): Promise<CanonTarget | null> {
     const collection = kind === 'entity' ? this.entities : kind === 'fact' ? this.facts : kind === 'relation' ? this.relations : kind === 'event' ? this.events : this.claims;
@@ -1233,9 +1395,11 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
   }
 
   loadSnapshot(snapshot: MemoryRepositorySnapshot): void {
-    const refill = <T>(target: Map<string, T>, items: T[], key: (item: T) => string): void => {
+    const refill = <T>(target: Map<string, T>, items: T[] | undefined, key: (item: T) => string): void => {
       target.clear();
-      for (const item of items) target.set(key(item), item);
+      if (items) {
+        for (const item of items) target.set(key(item), item);
+      }
     };
     refill(this.worlds, snapshot.worlds, (item) => item.id);
     refill(this.branches, snapshot.branches, (item) => item.id);
@@ -1266,13 +1430,13 @@ export class InMemoryWorldRepository implements WorldRepository, TemporalReposit
     refill(this.calendars, snapshot.calendars, (item) => item.id);
     refill(this.calendarVersions, snapshot.calendarVersions, (item) => item.id);
     this.revisions.clear();
-    for (const [worldId, records] of snapshot.revisions) this.revisions.set(worldId, records);
+    for (const [worldId, records] of snapshot.revisions ?? []) this.revisions.set(worldId, records);
     this.changes.clear();
-    for (const [worldId, records] of snapshot.changes) this.changes.set(worldId, records);
+    for (const [worldId, records] of snapshot.changes ?? []) this.changes.set(worldId, records);
     this.idempotency.clear();
-    for (const [key, record] of snapshot.idempotency) this.idempotency.set(key, record);
+    for (const [key, record] of snapshot.idempotency ?? []) this.idempotency.set(key, record);
     this.operationIdempotency.clear();
-    for (const [key, record] of snapshot.operationIdempotency) this.operationIdempotency.set(key, record);
+    for (const [key, record] of snapshot.operationIdempotency ?? []) this.operationIdempotency.set(key, record);
     refill(this.proposals, snapshot.proposals, (item) => item.id);
   }
 }
