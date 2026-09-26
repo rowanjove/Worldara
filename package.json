@@ -15,6 +15,7 @@
     "desktop:build": "pnpm desktop:prep && pnpm dlx @tauri-apps/cli build"
   },
   "devDependencies": {
+    "puppeteer-core": "^25.12.0",
     "turbo": "^2.5.6"
   }
 }
