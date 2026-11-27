@@ -4,7 +4,7 @@
 
 [简体中文 README](./README.md) · Current Version `v1.1.0`
 
-Worldara is a local-first workspace engineered for expansive narratives and deep worldbuilding. Characters, timelines, territories, magic systems, factions, and manuscript chapters are organized into structured data models—continually checked for logical consistency and chronological continuity as you write.
+Worldara is a standalone workspace engineered for expansive narratives and deep worldbuilding. Characters, timelines, territories, magic systems, factions, and manuscript chapters are organized into structured data models—continually checked for logical consistency and chronological continuity as you write.
 
 ---
 
@@ -60,7 +60,7 @@ The following screenshots are captured from the built-in demo world `The Amber C
 - **Foreshadowing Lifecycle Radar**: Track setup clues, narrative development, and resolution/abandonment to prevent dropped plot threads.
 - **Character Presence Matrix**: Analyze character scene frequency and character-pair interactions across every chapter.
 
-### 5. Local-First Sovereignty & World Bible Export
+### 5. Full Data Ownership & World Bible Export
 - **100% Private & Local**: Stores data in local SQLite or self-hosted PostgreSQL without mandatory cloud sync or tracking.
 - **Publication-Ready World Bible**: One-click export into formatted Markdown books, portable JSON backups, or static read-only wikis.
 - **Selective AI Collaboration**: Connect to any OpenAI-compatible API for brainstorming; AI suggestions are always strictly confined to draft proposals.
