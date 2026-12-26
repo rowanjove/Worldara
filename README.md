@@ -162,6 +162,10 @@ pnpm build
 
 ---
 
+## 相关项目
+
+- **[栖墨 INKREST](https://github.com/rowanjove/INKREST)**：Worldara 侧重结构化世界观正典、架空历法与网格地图（实验态）；如果你需要端到端的多 Agent 长篇正文写作流水线、质量门禁与 DOCX/EPUB/PDF 出版导出，请查看主干产品 INKREST。
+
 ## 许可证
 
 本项目基于 [Apache License 2.0](./LICENSE) 开源。

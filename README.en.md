@@ -160,6 +160,10 @@ pnpm build
 
 ---
 
+## Related Projects
+
+- **[INKREST](https://github.com/rowanjove/INKREST)**: Worldara focuses on structured worldbuilding, custom calendars, and grid maps (experimental). For end-to-end multi-agent long-form manuscript drafting, quality gates, and DOCX/EPUB/PDF publishing, see INKREST.
+
 ## License
 
 Licensed under the [Apache License 2.0](./LICENSE).
