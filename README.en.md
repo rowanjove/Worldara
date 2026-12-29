@@ -4,6 +4,10 @@
 
 [简体中文 README](./README.md) · Current Version `v1.1.0`
 
+[Windows x64 installer](https://github.com/rowanjove/Worldara/releases/download/v1.1.0/Worldara_1.1.0_x64-setup.exe) · [SHA-256](https://github.com/rowanjove/Worldara/releases/download/v1.1.0/Worldara_1.1.0_x64-setup.exe.sha256)
+
+Requires WebView2. Verify the checksum before opening the unsigned installer.
+
 Worldara is a standalone workspace engineered for expansive narratives and deep worldbuilding. Characters, timelines, territories, magic systems, factions, and manuscript chapters are organized into structured data models—continually checked for logical consistency and chronological continuity as you write.
 
 ---

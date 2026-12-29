@@ -4,6 +4,10 @@
 
 [English README](./README.en.md) · 当前版本 `v1.1.0`
 
+[下载 Windows x64 安装包](https://github.com/rowanjove/Worldara/releases/download/v1.1.0/Worldara_1.1.0_x64-setup.exe) · [SHA-256](https://github.com/rowanjove/Worldara/releases/download/v1.1.0/Worldara_1.1.0_x64-setup.exe.sha256)
+
+需要 WebView2。安装包未签名，请先核对校验值。
+
 Worldara（世界格）是一套专为长篇叙事和庞大世界观设计的本地化创作工作台。在这里，人物生卒年、地理疆域、势力兴衰、历史时间线、魔法规则与分卷手稿不再混乱地堆在备忘录或零散文档中；它们拥有清晰的数据结构，并在写作过程中实时进行逻辑与因果一致性核对。
 
 ---
